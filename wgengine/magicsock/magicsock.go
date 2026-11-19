@@ -1895,6 +1895,10 @@ type udpReceiveConfig struct {
 	// The metrics may be nil.
 	directPackets, peerRelayPackets *expvar.Int
 	directBytes, peerRelayBytes     *expvar.Int
+
+	// lifetime ends with the bind Open that owns the receive function.
+	// It may be nil.
+	lifetime *udpReceiveLifetime
 }
 
 const (
@@ -1939,7 +1943,7 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 			if c.connCtx.Err() != nil {
 				return 0, net.ErrClosed
 			}
-			numMsgs, err := ruc.ReadBatch(cfg.socket, slab, batchingPackets)
+			numMsgs, err := ruc.readBatch(cfg.socket, slab, batchingPackets, cfg.lifetime)
 			if err != nil {
 				if neterror.PacketWasTruncated(err) {
 					continue
@@ -3697,8 +3701,9 @@ func (c *Conn) Bind() conn.Bind {
 // The subsequent Close is a real close.
 type connBind struct {
 	*Conn
-	mu     sync.Mutex
-	closed bool
+	mu              sync.Mutex
+	closed          bool
+	receiveLifetime *udpReceiveLifetime
 }
 
 // These are compile-time assertions that connBind implements the wireguard-go
@@ -3735,8 +3740,10 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 		return nil, 0, errors.New("magicsock: connBind already open")
 	}
 	c.closed = false
+	c.receiveLifetime = new(udpReceiveLifetime)
 	var fns []conn.ReceiveFunc
 	for _, cfg := range c.udpReceiveConfigs() {
+		cfg.lifetime = c.receiveLifetime
 		fns = append(fns, c.mkReceiveFunc(cfg))
 	}
 	fns = append(fns, c.mkReceiveDERPFunc())
@@ -3823,6 +3830,9 @@ func (c *connBind) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.receiveLifetime.mu.Lock()
+	c.receiveLifetime.closed = true
+	c.receiveLifetime.mu.Unlock()
 	// Unblock all outstanding receives.
 	c.pconn4.Close()
 	c.pconn6.Close()
