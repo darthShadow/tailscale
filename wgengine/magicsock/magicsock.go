@@ -156,6 +156,11 @@ type metrics struct {
 
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
+	relayedDataAllowed func(peer key.NodePublic) bool
+	derpDataSuppressed atomic.Int64
+	relayedDataSent    func(peer key.NodePublic)
+	signalingRegions   map[int]SignalingRegion
+
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
 
@@ -457,6 +462,24 @@ func (c *Conn) dlogf(format string, a ...any) {
 
 // Options contains options for Listen.
 type Options struct {
+	// RelayedDataAllowed, when set, decides each non-disco DERP send by peer.
+	// A nil callback preserves upstream behavior. Disco and direct UDP pass
+	// independently. The callback must be safe for concurrent calls.
+	RelayedDataAllowed func(peer key.NodePublic) bool
+
+	// RelayedDataSent, when set, is called with the peer's key once for
+	// each non-disco DERP data packet queued to a DERP writer. A queued
+	// packet can still be evicted by a later send or dropped by the relay.
+	// A nil callback preserves upstream behavior. It runs on the send path,
+	// possibly under magicsock's locks, so it must not block or call the
+	// Conn, and it must be safe for concurrent calls.
+	RelayedDataSent func(peer key.NodePublic)
+
+	// SignalingRegions supplies optional DERP stream dials by region ID.
+	// Each region still needs a DERP map node to supply the dial URL.
+	// Configure the map before NewConn and do not mutate it afterward.
+	SignalingRegions map[int]SignalingRegion
+
 	// EventBus, if non-nil, is used for event publication and subscription by
 	// each Conn created from these Options. It must not be nil outside of
 	// tests.
@@ -656,6 +679,9 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 
 	c := newConn(opts.logf())
+	c.relayedDataAllowed = opts.RelayedDataAllowed
+	c.relayedDataSent = opts.RelayedDataSent
+	c.signalingRegions = opts.SignalingRegions
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1755,6 +1781,11 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 		return c.sendUDP(addr, b, isDisco, isGeneveEncap)
 	}
 
+	if !isDisco && c.relayedDataAllowed != nil && !c.relayedDataAllowed(pubKey) {
+		c.derpDataSuppressed.Add(1)
+		return false, nil
+	}
+
 	regionID := tailcfg.DERPRegionID(addr.Port())
 	ch := c.derpWriteChanForRegion(regionID, pubKey)
 	if ch == nil {
@@ -1777,6 +1808,9 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 			return false, errConnClosed
 		case ch <- wr:
 			metricSendDERPQueued.Add(1)
+			if !isDisco && c.relayedDataSent != nil {
+				c.relayedDataSent(pubKey)
+			}
 			return true, nil
 		default:
 			select {
