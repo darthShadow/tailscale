@@ -297,6 +297,14 @@ type Conn struct {
 
 	onlyTCP443 atomic.Bool
 
+	// localDenied is the denial generation shifted left one, with the low bit
+	// set when the OS denied a send to a local-network address (see
+	// noteLocalSendDenied). Rebind and ClearLocalSendDenied clear the bit and
+	// advance the generation.
+	localDenied atomic.Uint64
+	// permissionDeniedFn replaces the platform's denial rule; only tests set it.
+	permissionDeniedFn func(error) bool
+
 	closed  bool        // Close was called
 	closing atomic.Bool // Close is in progress (or done)
 
@@ -1697,6 +1705,7 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 	default:
 		panic("bogus sendUDPBatch addr type")
 	}
+	gen := c.localDenyGen()
 	if isIPv6 {
 		err = c.pconn6.WriteWireGuardBatchTo(flow, buffs, addr, offset)
 	} else {
@@ -1707,7 +1716,7 @@ func (c *Conn) sendUDPBatch(flow int, addr epAddr, buffs [][]byte, offset int) (
 			c.logf("magicsock: %s", errGSO.Error())
 			err = errGSO.RetryErr
 		} else {
-			c.maybeRebindOnWriteError(err)
+			c.maybeRebindOnSendError(gen, addr.ap.Addr(), err)
 		}
 	}
 	return err == nil, err
@@ -1719,6 +1728,7 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 	if !hasUDPTransport {
 		return false, errNoUDP
 	}
+	gen := c.localDenyGen()
 	sent, err = c.sendUDPStd(ipp, b)
 	if err != nil {
 		if isGeneveEncap {
@@ -1726,7 +1736,7 @@ func (c *Conn) sendUDP(ipp netip.AddrPort, b []byte, isDisco bool, isGeneveEncap
 		} else {
 			metricSendUDPError.Add(1)
 		}
-		c.maybeRebindOnWriteError(err)
+		c.maybeRebindOnSendError(gen, ipp.Addr(), err)
 	} else {
 		if sent && !isDisco {
 			switch {
@@ -4194,6 +4204,7 @@ func (c *Conn) rebind(curPortFate currentPortFate) error {
 // It should be followed by a call to ReSTUN.
 func (c *Conn) Rebind() {
 	metricRebindCalls.Add(1)
+	c.ClearLocalSendDenied()
 	if err := c.rebind(keepCurrentPort); err != nil {
 		c.logf("%v", err)
 		return

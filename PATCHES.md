@@ -28,13 +28,14 @@ Transport policy changes are opt-in. Default `magicsock.Options` and a
 `derphttp.Client` without `StreamDial` retain upstream transport policy.
 T9, T10 and T11 change behavior for all callers: T9 fixes the bind receive
 shutdown contract, T10 the static-endpoint read, and T11 the DERP mirror of
-handshake retries.
+handshake retries. T12 changes behavior on Android only.
 
 Each patch lives in one of these commits:
 
 - DERP: `feat(derp): authenticate signaling streams and gate relayed data per peer`
 - UDP path: `feat(magicsock): keep direct UDP paths usable for QUIC and quick to recover`
 - Bind receive lifetime: `fix(magicsock): closed bind receives never read a replaced socket`
+- Local network: `feat(magicsock): skip local-network candidates Android denies`
 
 | Patch | Commit | Why | Intent | Tests |
 |---|---|---|---|---|
@@ -46,6 +47,7 @@ Each patch lives in one of these commits:
 | T9 | Bind receive lifetime | Shunpike reads every QUIC packet through one bind's receive functions, so a stale receive function would take the live bind's packets. | End each bind Open's UDP receive lifetime before Close closes sockets. All receive functions of one Open share its lifetime. Coordinate each socket snapshot and replacement retry with that lifetime; reopening leaves old receive functions closed. Preserve open-bind retries and DERP sentinel draining. | `TestBindReceiveLifetime` |
 | T10 | UDP path | Shunpike announces its configured endpoints through `SetStaticEndpoints` while magicsock refreshes its endpoint list, and the refresh read the static endpoints without the lock that guards them. | `determineEndpoints` copies the static endpoints under the connection lock and ranges over the copy. Entries still join as explicitly configured endpoints at the same position in the list. | `TestStaticEndpointsDuringEndpointRefresh` (run with `-race`) |
 | T11 | UDP path | Upstream mirrors a batch to DERP when any packet passes `device.PacketIsRetry`, which reads one bit, bit 31 of the first word. In a QUIC short-header packet that bit is part of the connection ID, so QUIC data on a direct path was also mirrored to DERP, where relayed data is refused and counted as suppressed. | Count a packet as a handshake retry only when its message type, the first word without the retry bit, is a handshake initiation or response. WireGuard handshake retries are still mirrored; a QUIC packet never matches, because its fixed bit makes the type at least `0x40`. | `TestForcedMirrorIgnoresQUICPackets`, `TestHandshakeRetryDetection` |
+| T12 | Local network | Android denies an app sends to the local network until the user grants a permission, and reports it as `EPERM` on the send. Upstream reads every `EPERM` as a socket that a rebind heals, so each denied discovery ping would rebind the socket and re-run STUN, which resets the paths that work. | On Android only (`local_network_android.go`; `local_network_other.go` is false everywhere else, where `EPERM` keeps its upstream meaning), a send that fails with `EPERM` to a private, unique local or link-local unicast address sets a flag, readable through `LocalSendDenied()`, and does not rebind. While the flag is set, magicsock sends no discovery ping to a direct candidate of that kind. `Rebind` and `ClearLocalSendDenied()` clear it and end its generation: a send that began before the clear cannot set the flag afterwards. A timeout, any other error and any other address never set it. | `TestLocalSendDeniedIsSetOnlyByPermissionDenialToALocalAddress`, `TestSendUDPRecordsADenialAndSkipsTheRebind`, `TestLocalSendDenialDoesNotRebind`, `TestPermissionDenialOffAndroidKeepsTheUpstreamRebind`, `TestDenialFromASendPausedAcrossAClearDoesNotLand`, `TestLocalSendDeniedSkipsLocalCandidatesUntilCleared`, `TestRebindClearsLocalSendDenied` (they install the Android rule on the Conn, `permissionDeniedFn`, so they run on any host) |
 
 T3 (ECN), T4 (UDP buffer sizing) and T6 (patch-level constants) are not part
 of this fork. Upstream's UDP buffer settings stay in place. This fork adds no
