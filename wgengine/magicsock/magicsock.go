@@ -247,6 +247,9 @@ type Conn struct {
 	// noV4Send is whether IPv4 UDP is known to be unable to transmit
 	// at all. This could happen if the socket is in an invalid state
 	// (as can happen on darwin after a network link status change).
+	// It is set only when the last netcheck sent an IPv4 probe and the
+	// send failed; a netcheck that sent none (every DERP node has STUN
+	// disabled) says nothing about the socket.
 	noV4Send atomic.Bool
 
 	// networkUp is whether the network is up (some interface is up
@@ -1149,7 +1152,7 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.lastNetCheckReport.Store(report)
 	c.noV4.Store(!report.IPv4)
 	c.noV6.Store(!report.IPv6)
-	c.noV4Send.Store(!report.IPv4CanSend)
+	c.noV4Send.Store(report.IPv4SendAttempted && !report.IPv4CanSend)
 
 	ni := &tailcfg.NetInfo{
 		DERPLatency:           map[string]float64{},
@@ -1825,12 +1828,12 @@ func (c *Conn) sendUDPStd(addr netip.AddrPort, b []byte) (sent bool, err error) 
 	switch {
 	case addr.Addr().Is4():
 		_, err = c.pconn4.WriteToUDPAddrPort(b, addr)
-		if err != nil && (c.noV4.Load() || neterror.TreatAsLostUDP(err)) {
+		if err != nil && (c.noV4.Load() || neterror.TreatAsLostUDP(err)) && !c.isLocalSendDenial(addr.Addr(), err) {
 			return false, nil
 		}
 	case addr.Addr().Is6():
 		_, err = c.pconn6.WriteToUDPAddrPort(b, addr)
-		if err != nil && (c.noV6.Load() || neterror.TreatAsLostUDP(err)) {
+		if err != nil && (c.noV6.Load() || neterror.TreatAsLostUDP(err)) && !c.isLocalSendDenial(addr.Addr(), err) {
 			return false, nil
 		}
 	default:

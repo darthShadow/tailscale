@@ -100,6 +100,38 @@ func TestSendUDPRecordsADenialAndSkipsTheRebind(t *testing.T) {
 	}
 }
 
+// A failed send is swallowed as a lost packet while netcheck says the family is
+// missing (noV4, noV6). A denial to a local-network address is not swallowed,
+// so the flag comes back after a clear even then; every other error, and a
+// denial to any other address, stays swallowed.
+func TestLocalSendDenialIsNotSwallowedByNoV4OrNoV6(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		addr       string
+		err        error
+		wantDenied bool
+	}{
+		{"private IPv4, denied", "192.168.1.10:41641", syscall.EACCES, true},
+		{"unique local IPv6, denied", "[fd00::1]:41641", syscall.EACCES, true},
+		{"public IPv4, denied", "203.0.113.5:41641", syscall.EACCES, false},
+		{"public IPv6, denied", "[2001:db8::1]:41641", syscall.EACCES, false},
+		{"private IPv4, refused", "192.168.1.10:41641", syscall.ECONNREFUSED, false},
+		{"unique local IPv6, refused", "[fd00::1]:41641", syscall.ECONNREFUSED, false},
+	} {
+		c := newDenyTestConn(t, func(netip.AddrPort) error { return tc.err })
+		c.permissionDeniedFn = func(err error) bool { return errors.Is(err, syscall.EACCES) }
+		c.noV4.Store(true)
+		c.noV6.Store(true)
+		_, err := c.sendUDP(netip.MustParseAddrPort(tc.addr), []byte("x"), true, false)
+		if got := c.LocalSendDenied(); got != tc.wantDenied {
+			t.Errorf("%s: LocalSendDenied = %v, want %v", tc.name, got, tc.wantDenied)
+		}
+		if got := err != nil; got != tc.wantDenied {
+			t.Errorf("%s: sendUDP error = %v, want an error only for a local-network denial (%v)", tc.name, err, tc.wantDenied)
+		}
+	}
+}
+
 // A denied send to the local network does not rebind the socket, which would
 // only disturb working paths; a denied send elsewhere still does.
 func TestLocalSendDenialDoesNotRebind(t *testing.T) {

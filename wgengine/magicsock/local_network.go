@@ -27,6 +27,13 @@ func (c *Conn) permissionDenied(err error) bool {
 // and hands it to noteLocalSendDenied with the error.
 func (c *Conn) localDenyGen() uint64 { return c.localDenied.Load() >> 1 }
 
+// isLocalSendDenial reports whether err is the OS refusing a send to a, an
+// address that the platform's local-network permission guards. A timeout, a
+// lost packet, any other error and any other address are not.
+func (c *Conn) isLocalSendDenial(a netip.Addr, err error) bool {
+	return err != nil && isLocalNetworkAddr(a) && c.permissionDenied(err)
+}
+
 // noteLocalSendDenied records that the OS refused a send to a with err, and
 // reports whether it did. Only a permission denial to a local-network address
 // counts; a timeout, a lost packet or any other error never does. gen is the
@@ -34,7 +41,7 @@ func (c *Conn) localDenyGen() uint64 { return c.localDenied.Load() >> 1 }
 // the generation, so a denial from before the clear is reported as a denial
 // (the caller must not rebind) but does not set the flag.
 func (c *Conn) noteLocalSendDenied(gen uint64, a netip.Addr, err error) bool {
-	if err == nil || !isLocalNetworkAddr(a) || !c.permissionDenied(err) {
+	if !c.isLocalSendDenial(a, err) {
 		return false
 	}
 	if c.localDenied.CompareAndSwap(gen<<1, gen<<1|1) {
