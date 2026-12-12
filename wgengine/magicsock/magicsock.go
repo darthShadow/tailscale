@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tailscale/wireguard-go/conn"
@@ -156,10 +157,14 @@ type metrics struct {
 
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
-	relayedDataAllowed func(peer key.NodePublic) bool
-	derpDataSuppressed atomic.Int64
-	relayedDataSent    func(peer key.NodePublic)
-	signalingRegions   map[int]SignalingRegion
+	relayedDataAllowed      func(peer key.NodePublic) bool
+	derpDataSuppressed      atomic.Int64
+	relayedDataSent         func(peer key.NodePublic)
+	quicDontFragment        func(string, string, syscall.RawConn) error
+	signalingRegions        map[int]SignalingRegion
+	maxCallMeMaybeEndpoints int
+	directPathRecovery      bool
+	directPathFunc          func(peer key.NodePublic, p DirectPath)
 
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
@@ -460,6 +465,15 @@ func (c *Conn) dlogf(format string, a ...any) {
 	}
 }
 
+// DirectPath is the direct path magicsock publishes for a peer.
+type DirectPath struct {
+	Addr       netip.AddrPort  // the trusted or held direct address; the zero value means none
+	Disco      key.DiscoPublic // the disco key Addr was validated under
+	ValidUntil mono.Time       // Addr counts as direct only before this instant
+	Hold       bool            // Addr is held for a new endpoint, not freshly trusted
+	Changed    bool            // a direct pong brought fresh trust or switched Addr
+}
+
 // Options contains options for Listen.
 type Options struct {
 	// RelayedDataAllowed, when set, decides each non-disco DERP send by peer.
@@ -475,10 +489,37 @@ type Options struct {
 	// Conn, and it must be safe for concurrent calls.
 	RelayedDataSent func(peer key.NodePublic)
 
+	// QUICDontFragment sets DF before each UDP socket is exposed, including
+	// rebinds. It must return an error if fragmentation cannot be disabled.
+	// A nil callback preserves upstream socket creation.
+	QUICDontFragment func(network, address string, raw syscall.RawConn) error
+
 	// SignalingRegions supplies optional DERP stream dials by region ID.
 	// Each region still needs a DERP map node to supply the dial URL.
 	// Configure the map before NewConn and do not mutate it afterward.
 	SignalingRegions map[int]SignalingRegion
+
+	// MaxCallMeMaybeEndpoints caps advertised endpoints when positive.
+	// Zero preserves upstream's uncapped endpoint order.
+	MaxCallMeMaybeEndpoints int
+
+	// DirectPathRecovery enables prompt revalidation after endpoint changes
+	// and liveness loss. False preserves upstream path discovery.
+	DirectPathRecovery bool
+
+	// DirectPathFunc, if non-nil, runs once at the end of each change to a peer's
+	// published direct path, with the endpoint's final state: each trusted direct
+	// pong for the best address (first validation, a switch, and each refresh),
+	// each hold set for a new endpoint (Hold true: the address stays current while
+	// its trust is expired, which is no fresh evidence that it works), and each
+	// clear (a disco key change, clearBestAddrLocked, revalidation, rebind, or the
+	// peer's removal). A removed endpoint publishes nothing after its removal clear.
+	// Expiry of ValidUntil publishes nothing; readers compare it with mono.Now().
+	// It runs synchronously while the peer's endpoint lock is held, and the Conn
+	// lock at some call sites, so it must be cheap, must not block, must not take
+	// a lock held while calling into this Conn, must not call into this Conn, and
+	// must be safe for concurrent calls.
+	DirectPathFunc func(peer key.NodePublic, p DirectPath)
 
 	// EventBus, if non-nil, is used for event publication and subscription by
 	// each Conn created from these Options. It must not be nil outside of
@@ -681,7 +722,11 @@ func NewConn(opts Options) (*Conn, error) {
 	c := newConn(opts.logf())
 	c.relayedDataAllowed = opts.RelayedDataAllowed
 	c.relayedDataSent = opts.RelayedDataSent
+	c.quicDontFragment = opts.QUICDontFragment
 	c.signalingRegions = opts.SignalingRegions
+	c.maxCallMeMaybeEndpoints = opts.MaxCallMeMaybeEndpoints
+	c.directPathRecovery = opts.DirectPathRecovery
+	c.directPathFunc = opts.DirectPathFunc
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -989,9 +1034,36 @@ func (c *Conn) updateEndpoints(why string) {
 		return
 	}
 
+	c.setEndpointsAndNotify(endpoints)
+}
+
+func (c *Conn) setEndpointsAndNotify(endpoints []tailcfg.Endpoint) {
 	if c.setEndpoints(endpoints) {
 		c.logEndpointChange(endpoints)
 		c.epFunc(endpoints)
+		if c.directPathRecovery {
+			var peers []struct {
+				de       *endpoint
+				derpAddr netip.AddrPort
+			}
+			now := mono.Now()
+			c.mu.Lock()
+			c.peerMap.forEachEndpoint(func(de *endpoint) {
+				de.mu.Lock()
+				defer de.mu.Unlock()
+				if de.derpAddr.IsValid() && (de.dataActiveLocked(now) || de.recoveryEpisodeRetryLocked(now)) {
+					peers = append(peers, struct {
+						de       *endpoint
+						derpAddr netip.AddrPort
+					}{de, de.derpAddr})
+				}
+			})
+			c.mu.Unlock()
+			c.logf("magicsock: announcing new endpoints to %d active peers", len(peers))
+			for _, peer := range peers {
+				c.enqueueCallMeMaybe(peer.derpAddr, peer.de)
+			}
+		}
 	}
 }
 
@@ -2820,8 +2892,12 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 		return
 	}
 
-	eps := make([]netip.AddrPort, 0, len(c.lastEndpoints))
-	for _, ep := range c.lastEndpoints {
+	endpoints := c.lastEndpoints
+	if c.maxCallMeMaybeEndpoints > 0 {
+		endpoints = CapEndpoints(endpoints, c.maxCallMeMaybeEndpoints)
+	}
+	eps := make([]netip.AddrPort, 0, len(endpoints))
+	for _, ep := range endpoints {
 		eps = append(eps, ep.Addr)
 	}
 	go de.c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
@@ -3435,6 +3511,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 	if ep.updateDiscoKey(n.DiscoKey()) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()
+		ep.publishDirectPathLocked(causeMutation, false)
 		ep.mu.Unlock()
 	}
 
@@ -3932,6 +4009,9 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
 	}
 	if c.testOnlyPacketListener != nil {
+		if c.quicDontFragment != nil {
+			return nil, 0, errors.New("QUIC DF control requires the UDP listener")
+		}
 		addr := net.JoinHostPort("", fmt.Sprint(port))
 		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
 		if err != nil {
@@ -3947,11 +4027,23 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		}
 		return []nettype.PacketConn{pconn}, port, nil
 	}
+	control := netns.Listener(c.logf, c.netMon).Control
+	if c.quicDontFragment != nil {
+		previous := control
+		control = func(network, address string, raw syscall.RawConn) error {
+			if previous != nil {
+				if err := previous(network, address, raw); err != nil {
+					return err
+				}
+			}
+			return c.quicDontFragment(network, address, raw)
+		}
+	}
 	pconns, boundPort, err := sockopts.BindUDPGroup(
 		ctx,
 		logger.WithPrefix(c.logf, "magicsock: "+network+": "),
 		c.udpSockets,
-		netns.Listener(c.logf, c.netMon).Control,
+		control,
 		network,
 		port,
 	)
@@ -4089,6 +4181,15 @@ func (c *Conn) Rebind() {
 	metricRebindCalls.Add(1)
 	if err := c.rebind(keepCurrentPort); err != nil {
 		c.logf("%v", err)
+		if c.directPathRecovery {
+			// The old sockets are closed whether or not the IPv4 bind
+			// succeeded, so what they carried is no longer trusted: start the
+			// revalidation boundary and publish each endpoint's clear before
+			// returning. Without it a pong the old socket already read would
+			// count as fresh after the rebind. The reset touches endpoint
+			// state only, so it is safe with the sockets unbound.
+			c.resetEndpointStates()
+		}
 		return
 	}
 
@@ -4223,6 +4324,7 @@ func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 			}
 			ep.mu.Lock()
 			ep.setEndpointsLocked(views.SliceOf(m.Endpoints))
+			ep.publishDirectPathLocked(causeMutation, false)
 			ep.mu.Unlock()
 		}
 	}
@@ -4833,6 +4935,7 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 	if ep.updateTSMPDiscoKey(discoKey) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()
+		ep.publishDirectPathLocked(causeMutation, false)
 		ep.mu.Unlock()
 	}
 	c.peerMap.upsertEndpoint(ep, oldDiscoKey, true)
