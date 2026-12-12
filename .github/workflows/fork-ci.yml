@@ -1,0 +1,84 @@
+# CI for the shunpike patches on this fork. Upstream's workflows are disabled
+# here; this one tests what the fork adds and what shunpike needs from it.
+name: Fork CI
+
+on:
+  push:
+    branches-ignore: [upstream-main, "kept/**"]
+    tags: ["v*-shunpike.*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  GOWORK: "off"
+  # The packages the fork changes. A change outside them fails the lint job.
+  PKGS: ./derp/... ./wgengine/magicsock/... ./net/batching/... ./net/netcheck/... ./envknob/...
+
+jobs:
+  patched-packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - run: go build ./...
+      # The library packages, as shunpike builds them for its mobile targets.
+      - name: Cross-build android, darwin and ios
+        run: |
+          for goos in android darwin ios; do
+            pkgs=$(CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go list -e -f '{{if ne .Name "main"}}{{.ImportPath}}{{end}}' $PKGS)
+            CGO_ENABLED=0 GOOS=$goos GOARCH=arm64 go build $pkgs
+          done
+      # Upstream vets with its own analyzer set (cmd/vet), not the default one.
+      - run: go build -o "$RUNNER_TEMP/vettool" tailscale.com/cmd/vet
+      - run: go vet -vettool="$RUNNER_TEMP/vettool" $PKGS
+      - run: go test -race -timeout 20m $PKGS
+
+  # Lints only the lines this fork changes: every pass reports only issues on
+  # lines changed since the Base: commit in PATCHES.md.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+      - name: Base check
+        run: |
+          base=$(grep -m1 -oE '[0-9a-f]{40}' < <(sed -n '/Base:/,$p' PATCHES.md))
+          test -n "$base"
+          git cat-file -e "$base^{commit}"
+          git merge-base --is-ancestor "$base" HEAD
+          if [ "$GITHUB_EVENT_NAME" = push ] && { [ "$GITHUB_REF" = refs/heads/main ] || [ "$GITHUB_REF_TYPE" = tag ]; }; then
+            test "$(git rev-list --count "$base..HEAD")" = 7
+          fi
+          echo "BASE=$base" >>"$GITHUB_ENV"
+      - name: Patched packages
+        run: |
+          want=$(go list -e -f '{{.Dir}}' $PKGS | sort -u)
+          bad=0
+          for f in $(git diff --name-only --diff-filter=d "$BASE" HEAD -- '*.go'); do
+            grep -qE '^// Code generated .* DO NOT EDIT\.$' "$f" && continue
+            grep -qxF "$PWD/$(dirname "$f")" <<<"$want" || { echo "::error file=$f::changed since Base, in a package outside PKGS"; bad=1; }
+          done
+          exit $bad
+      - name: Install golangci-lint
+        run: GOBIN="$RUNNER_TEMP/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+      - name: Lint with upstream's config
+        run: '"$RUNNER_TEMP/bin/golangci-lint" run --new-from-rev="$BASE" --config .golangci.yml $PKGS'
+      - name: Lint with shunpike's policy
+        run: '"$RUNNER_TEMP/bin/golangci-lint" run --new-from-rev="$BASE" --config .golangci-fork.yml $PKGS'
+      - name: Lint with shunpike's policy for android
+        run: 'GOOS=android "$RUNNER_TEMP/bin/golangci-lint" run --new-from-rev="$BASE" --config .golangci-fork.yml ./wgengine/magicsock/...'
+      - name: Build checklocks
+        run: go build -o "$RUNNER_TEMP/checklocks" gvisor.dev/gvisor/tools/checklocks/cmd/checklocks
+      - name: Run checklocks
+        run: go vet -vettool="$RUNNER_TEMP/checklocks" ./envknob
