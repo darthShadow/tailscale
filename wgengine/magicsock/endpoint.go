@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -92,9 +93,28 @@ type endpoint struct {
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
 	bestAddrAt         mono.Time   // time best address re-confirmed
 	trustBestAddrUntil mono.Time   // time when bestAddr expires
+	freshAfter         mono.Time   // earliest ping whose pong may validate the current recovery episode
+	lastSendData       mono.Time   // last outgoing data packet, excluding disco pings
+	firstUnansweredAt  mono.Time   // first unanswered ping to the trusted direct path
+	livenessTimer      *time.Timer
 	sentPing           map[stun.TxID]sentPing
 	endpointState      map[netip.AddrPort]*endpointState // netip.AddrPort type for key (instead of [epAddr]) as [endpointState] is irrelevant for Geneve-encapsulated paths
 	isCallMeMaybeEP    map[netip.AddrPort]bool
+
+	// statusAddr is the direct address that the status reports as current
+	// until statusUntil, although a new peer endpoint has expired its trust and
+	// the path is being revalidated; see revalidateNewEndpointLocked.
+	statusAddr  epAddr
+	statusUntil mono.Time
+
+	// pathDisco is the disco key of the last direct pong that trusted bestAddr.
+	// publishDirectPathLocked reports it for the trusted address and for its
+	// hold.
+	pathDisco key.DiscoPublic
+
+	// published is the last direct path that publishDirectPathLocked passed to
+	// Options.DirectPathFunc; the zero value means none or cleared.
+	published DirectPath
 
 	// The following fields are related to the new "silent disco"
 	// implementation that's a WIP as of 2022-10-20.
@@ -105,6 +125,129 @@ type endpoint struct {
 	expired         bool // whether the node has expired
 	isWireguardOnly bool // whether the endpoint is WireGuard only. Must not be changed after initializing the endpont.
 	relayCapable    bool // whether the node is capable of speaking via a [tailscale.com/net/udprelay.Server]
+}
+
+const directPathHeartbeatInterval = 500 * time.Millisecond
+
+// publishDirectPathLocked passes the endpoint's direct path to
+// Options.DirectPathFunc. Each mutator calls it once, at the end of its de.mu
+// critical section, so the function sees the final state; the nested helpers
+// (revalidateLocked, revalidateNewEndpointLocked, clearBestAddrLocked,
+// setBestAddrLocked, deleteEndpointLocked) never call it.
+//
+// The value is the trusted direct best address, else a live hold, else zero.
+// A trusted address is published only when pong is true: a direct pong for the
+// best address is the one event that is fresh evidence it works, so any other
+// mutator leaves a trusted path as it was published. Zero (a clear) is
+// published only when the last published value is not zero, so an endpoint
+// that was removed, or never had a path, stays quiet. changed is
+// DirectPath.Changed of a trusted value.
+//
+// de.mu must be held.
+func (de *endpoint) publishDirectPathLocked(pong, changed bool) {
+	fn := de.c.directPathFunc
+	if fn == nil {
+		return
+	}
+	now := mono.Now()
+	var p DirectPath
+	switch {
+	case de.isWireguardOnly:
+		// A WireGuard-only peer has no disco key, so nothing validated its path.
+	case de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil):
+		if !pong {
+			return
+		}
+		p = DirectPath{Addr: de.bestAddr.ap, Disco: de.pathDisco, ValidUntil: de.trustBestAddrUntil, Changed: changed}
+	case de.statusAddr.isDirect() && now.Before(de.statusUntil):
+		p = DirectPath{Addr: de.statusAddr.ap, Disco: de.pathDisco, ValidUntil: de.statusUntil, Hold: true}
+	}
+	if p.Addr.IsValid() {
+		if !pong && p == de.published {
+			return
+		}
+	} else if !de.published.Addr.IsValid() {
+		return
+	}
+	de.published = p
+	fn(de.publicKey, p)
+}
+
+func (de *endpoint) dataActiveLocked(now mono.Time) bool {
+	return !de.lastSendData.IsZero() && now.Sub(de.lastSendData) < 5*time.Second
+}
+
+func (de *endpoint) recoveryEpisodeRetryLocked(now mono.Time) bool {
+	return de.bestAddrAt.Before(de.freshAfter) && now.Sub(de.freshAfter) < 5*time.Second
+}
+
+// revalidateLocked expires trust while retaining the current path and its
+// latency. A nil targets sequence leaves pinging to handleCallMeMaybe's loop.
+func (de *endpoint) revalidateLocked(now mono.Time, targets iter.Seq[netip.AddrPort], source string) {
+	de.statusAddr, de.statusUntil = epAddr{}, 0 // only a new endpoint keeps the status current
+	de.trustBestAddrUntil = now
+	if !de.bestAddrAt.Before(de.freshAfter) {
+		de.freshAfter = now
+		de.c.logf("magicsock: disco: node %v revalidate (%s)", de.publicKey.ShortString(), source)
+	}
+	if targets != nil {
+		for addr := range targets {
+			if st := de.endpointState[addr]; st != nil {
+				st.lastPing = 0
+				de.startDiscoPingLocked(epAddr{ap: addr}, now, pingDiscovery, 0, nil)
+			}
+		}
+	}
+}
+
+// revalidateNewEndpointLocked is revalidateLocked for a new peer endpoint. A
+// new endpoint says nothing against the path in use, so while its trust is
+// expired and the pings run, the status keeps naming a trusted direct best
+// address as current until the trust it had would have ended. That is never
+// later than a status without the new endpoint would have said, and a ping
+// timeout still clears a dead path. A path that was not trusted when the
+// endpoint arrived gets no hold, and an armed liveness deadline caps the hold:
+// revalidation makes the liveness timer return without declaring the path
+// lost, so the deadline would otherwise pass with the status still current.
+func (de *endpoint) revalidateNewEndpointLocked(now mono.Time, targets iter.Seq[netip.AddrPort], source string) {
+	addr, until := de.statusAddr, de.statusUntil // a second new endpoint keeps the first one's hold
+	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
+		addr, until = de.bestAddr.epAddr, de.trustBestAddrUntil
+	}
+	if !de.firstUnansweredAt.IsZero() {
+		until = min(until, de.firstUnansweredAt.Add(max(time.Second, 3*de.bestAddr.latency)))
+	}
+	de.revalidateLocked(now, targets, source)
+	de.statusAddr, de.statusUntil = addr, until
+}
+
+func (de *endpoint) stopLivenessLocked() {
+	de.firstUnansweredAt = 0
+	if de.livenessTimer != nil {
+		de.livenessTimer.Stop()
+		de.livenessTimer = nil
+	}
+}
+
+func (de *endpoint) armLivenessLocked(addr epAddr, now mono.Time) {
+	if !de.c.directPathRecovery || !de.dataActiveLocked(now) || !addr.isDirect() ||
+		addr != de.bestAddr.epAddr || !now.Before(de.trustBestAddrUntil) || !de.firstUnansweredAt.IsZero() {
+		return
+	}
+	de.firstUnansweredAt = now
+	de.livenessTimer = time.AfterFunc(max(time.Second, 3*de.bestAddr.latency), func() {
+		de.mu.Lock()
+		if de.firstUnansweredAt != now || de.bestAddr.epAddr != addr || !mono.Now().Before(de.trustBestAddrUntil) {
+			de.mu.Unlock()
+			return
+		}
+		de.revalidateLocked(mono.Now(), maps.Keys(de.endpointState), "liveness")
+		de.firstUnansweredAt = 0
+		de.livenessTimer = nil
+		de.publishDirectPathLocked(false, false)
+		de.mu.Unlock()
+		go de.c.ReSTUN("direct-path-lost")
+	})
 }
 
 // udpRelayEndpointReady determines whether the given relay [addrQuality] should
@@ -134,9 +277,15 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 		de.setBestAddrLocked(maybeBest)
 		de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	}
+	de.publishDirectPathLocked(false, false)
 }
 
 func (de *endpoint) setBestAddrLocked(v addrQuality) {
+	if v.vni.IsSet() {
+		// A relay takes the best address: the hold on the direct address it
+		// replaces ends, so the publication that follows is a clear, not the hold.
+		de.statusAddr, de.statusUntil = epAddr{}, 0
+	}
 	if v.epAddr != de.bestAddr.epAddr {
 		de.probeUDPLifetime.resetCycleEndpointLocked()
 
@@ -544,7 +693,12 @@ func (st *endpointState) addPongReplyLocked(r pongReply) {
 	st.recentPong = i
 }
 
-func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) {
+// deleteEndpointLocked reports whether it deletes ep. Recovery retains the
+// current best for probing until the upstream ping timeout clears it.
+func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) bool {
+	if de.c.directPathRecovery && de.bestAddr.epAddr == (epAddr{ap: ep}) {
+		return false
+	}
 	de.debugUpdates.Add(EndpointChange{
 		When: time.Now(),
 		What: "deleteEndpointLocked-" + why,
@@ -560,6 +714,7 @@ func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) {
 		})
 		de.setBestAddrLocked(addrQuality{})
 	}
+	return true
 }
 
 // initFakeUDPAddr populates fakeWGAddr with a globally unique fake UDPAddr.
@@ -877,6 +1032,7 @@ func (de *endpoint) heartbeat() {
 	defer de.checkExitNodeResponsiveness()
 	defer de.mu.Unlock()
 	defer de.reportExitNodeHeartbeatStateLocked()
+	defer de.publishDirectPathLocked(false, false) // sendDiscoPingsLocked can delete the best address
 
 	if de.probeUDPLifetime != nil && de.probeUDPLifetime.timer != nil {
 		de.probeUDPLifetime.timer.Stop()
@@ -934,7 +1090,12 @@ func (de *endpoint) heartbeat() {
 		de.startDiscoPingLocked(udpAddr, now, pingHeartbeat, 0, nil)
 	}
 
-	if de.wantFullPingLocked(now) {
+	if de.c.directPathRecovery && de.recoveryEpisodeRetryLocked(now) {
+		for _, st := range de.endpointState {
+			st.lastPing = 0
+		}
+		de.sendDiscoPingsLocked(now, false)
+	} else if de.wantFullPingLocked(now) {
 		de.sendDiscoPingsLocked(now, true)
 	}
 
@@ -942,7 +1103,11 @@ func (de *endpoint) heartbeat() {
 		de.discoverUDPRelayPathsLocked(now)
 	}
 
-	de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
+	interval := heartbeatInterval
+	if de.c.directPathRecovery && de.dataActiveLocked(now) {
+		interval = directPathHeartbeatInterval
+	}
+	de.heartBeatTimer = time.AfterFunc(interval, de.heartbeat)
 }
 
 // setHeartbeatDisabled sets heartbeatDisabled to the provided value.
@@ -1117,6 +1282,13 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 
 	now := mono.Now()
+	if de.c.directPathRecovery && !de.dataActiveLocked(now) && !de.heartbeatDisabled {
+		if de.heartBeatTimer != nil {
+			de.heartBeatTimer.Stop()
+		}
+		de.heartBeatTimer = time.AfterFunc(directPathHeartbeatInterval, de.heartbeat)
+	}
+	de.lastSendData = now
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 
 	if !hasUDPTransport {
@@ -1127,6 +1299,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
 		de.sendDiscoPingsLocked(now, true)
+		de.publishDirectPathLocked(false, false) // only this arm can delete the best address
 		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
 		}
@@ -1256,6 +1429,7 @@ func (de *endpoint) discoPingTimeout(txid stun.TxID) {
 	bestUntrusted := mono.Now().After(de.trustBestAddrUntil)
 	if sp.to == de.bestAddr.epAddr && bestUntrusted {
 		de.clearBestAddrLocked()
+		de.publishDirectPathLocked(false, false)
 	}
 	if debugDisco() || !de.bestAddr.ap.IsValid() || bestUntrusted {
 		de.c.dlogf("[v1] magicsock: disco: timeout waiting for pong %x from %v (%v, %v)", txid[:6], sp.to, de.publicKey.ShortString(), de.discoShort())
@@ -1380,6 +1554,7 @@ func (de *endpoint) startDiscoPingLocked(ep epAddr, now mono.Time, purpose disco
 		}
 		st.lastPing = now
 	}
+	de.armLivenessLocked(ep, now)
 
 	// If we are doing a discovery ping or a CLI ping with no specified size
 	// to a non DERP address, then probe the MTU. Otherwise just send the
@@ -1432,8 +1607,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	de.lastFullPing = now
 	var sentAny bool
 	for ep, st := range de.endpointState {
-		if st.shouldDeleteLocked() {
-			de.deleteEndpointLocked("sendPingsLocked", ep)
+		if st.shouldDeleteLocked() && de.deleteEndpointLocked("sendPingsLocked", ep) {
 			continue
 		}
 		if runtime.GOOS == "js" {
@@ -1704,6 +1878,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 		if de.disco.CompareAndSwap(current, epDisco) {
 			de.mu.Lock()
 			de.changedActiveDiscoLocked()
+			de.publishDirectPathLocked(false, false)
 			de.mu.Unlock()
 			de.logKeyChange(current, epDisco, "keySeen")
 			return epDisco, true
@@ -1720,6 +1895,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 // de.mu must be held.
 func (de *endpoint) changedActiveDiscoLocked() {
 	de.trustBestAddrUntil = 0
+	de.statusAddr, de.statusUntil = epAddr{}, 0
 	de.invalidateDiscoPathLocked()
 }
 
@@ -1732,6 +1908,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	defer de.publishDirectPathLocked(false, false)
 
 	de.heartbeatDisabled = heartbeatDisabled
 	if buildfeatures.HasNATTraversal {
@@ -1816,6 +1993,13 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 			What: "updateFromNode-new-Endpoints",
 			To:   newIpps,
 		})
+		if de.c.directPathRecovery {
+			targets := newIpps
+			if !slices.Contains(targets, de.bestAddr.ap) {
+				targets = append(targets, de.bestAddr.ap)
+			}
+			de.revalidateNewEndpointLocked(mono.Now(), slices.Values(targets), "netmap")
+		}
 	}
 
 	// Now delete anything unless it's still in the network map or
@@ -1857,6 +2041,9 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
 	}
+	if de.c.directPathRecovery {
+		de.revalidateNewEndpointLocked(mono.Now(), slices.Values([]netip.AddrPort{ep, de.bestAddr.ap}), "ping")
+	}
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -1868,6 +2055,7 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		size2 := len(de.endpointState)
 		de.c.dlogf("[v1] magicsock: disco: addCandidateEndpoint pruned %v (%s) candidate set from %v to %v entries", de.discoShort(), de.publicKey.ShortString(), size, size2)
 	}
+	de.publishDirectPathLocked(false, false)
 	return false
 }
 
@@ -1879,6 +2067,7 @@ func (de *endpoint) clearBestAddrLocked() {
 	de.setBestAddrLocked(addrQuality{})
 	de.bestAddrAt = 0
 	de.trustBestAddrUntil = 0
+	de.statusAddr, de.statusUntil = epAddr{}, 0 // a cleared address cannot be held again
 }
 
 // noteBadEndpoint marks udpAddr as a bad endpoint that would need to be
@@ -1895,6 +2084,7 @@ func (de *endpoint) noteBadEndpoint(udpAddr epAddr) {
 			st.clear()
 		}
 	}
+	de.publishDirectPathLocked(false, false)
 }
 
 // noteConnectivityChange is called when connectivity changes enough
@@ -1904,11 +2094,24 @@ func (de *endpoint) noteConnectivityChange() {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	de.clearBestAddrLocked()
+	if !de.c.directPathRecovery {
+		de.clearBestAddrLocked()
+	}
 
 	for k := range de.endpointState {
 		de.endpointState[k].clear()
 	}
+	if de.c.directPathRecovery {
+		// A rebind opens a new freshness boundary even inside a recovery
+		// episode, where revalidateLocked keeps the episode's own: a pong to a
+		// ping from before the rebind came over the old sockets and must not
+		// renew the path, however late the old socket's reader delivers it.
+		now := mono.Now()
+		de.freshAfter = now
+		de.c.logf("magicsock: disco: node %v revalidate (rebind)", de.publicKey.ShortString())
+		de.revalidateLocked(now, maps.Keys(de.endpointState), "rebind")
+	}
+	de.publishDirectPathLocked(false, false)
 }
 
 // pingSizeToPktLen calculates the minimum path MTU that would permit
@@ -2014,16 +2217,24 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		}
 		go sp.resCB.cb(sp.resCB.res)
 	}
+	if de.c.directPathRecovery && sp.at.Before(de.freshAfter) {
+		return
+	}
 
 	// Promote this pong response to our current best address if it's lower latency.
 	// TODO(bradfitz): decide how latency vs. preference order affects decision
 	if hasUDPTransport && !isDerp {
+		wasTrusted := now.Before(de.trustBestAddrUntil)
 		thisPong := addrQuality{
 			epAddr:  sp.to,
 			latency: latency,
 			wireMTU: pingSizeToPktLen(sp.size, sp.to),
 		}
 		bestUntrusted := now.After(de.trustBestAddrUntil)
+		if de.c.directPathRecovery {
+			bestUntrusted = !wasTrusted
+		}
+		prevBest := de.bestAddr.epAddr
 		if betterAddr(thisPong, de.bestAddr) || bestUntrusted {
 			de.c.logf("magicsock: disco: node %v %v now using %v mtu=%v tx=%x", de.publicKey.ShortString(), de.discoShort(), sp.to, thisPong.wireMTU, m.TxID[:6])
 			de.debugUpdates.Add(EndpointChange{
@@ -2044,6 +2255,22 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			de.bestAddr.latency = latency
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+			// The path turned trusted, or the best address switched to a
+			// different direct address while trusted (a better path): either
+			// way the published address is one the caller has not recorded
+			// (Changed). A latency-only refresh of the same address is
+			// published too, unchanged. A pong that leaves the best address not
+			// direct publishes what the endpoint now shows, a clear or its live
+			// hold, and only if that differs from the last value published.
+			direct := thisPong.isDirect()
+			changed := false
+			if direct {
+				de.pathDisco = di.discoKey
+				de.stopLivenessLocked()
+				switched := de.bestAddr.epAddr != prevBest
+				changed = switched || (!wasTrusted && now.Before(de.trustBestAddrUntil))
+			}
+			de.publishDirectPathLocked(direct, changed)
 		}
 	}
 	return
@@ -2182,6 +2409,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	defer de.publishDirectPathLocked(false, false)
 
 	now := time.Now()
 	for ep := range de.isCallMeMaybeEP {
@@ -2204,6 +2432,9 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 		}
 	}
 	if len(newEPs) > 0 {
+		if de.c.directPathRecovery {
+			de.revalidateNewEndpointLocked(mono.Now(), nil, "callmemaybe")
+		}
 		de.debugUpdates.Add(EndpointChange{
 			When: time.Now(),
 			What: "handleCallMeMaybe-new-endpoints",
@@ -2227,6 +2458,9 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	for ep, want := range de.isCallMeMaybeEP {
 		if !want {
 			delete(de.isCallMeMaybeEP, ep)
+			if st := de.endpointState[ep]; st != nil {
+				st.callMeMaybeTime = time.Time{}
+			}
 			de.deleteEndpointLocked("handleCallMeMaybe", ep)
 		}
 	}
@@ -2271,7 +2505,9 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 	ps.LastWrite = de.lastSendExt.WallTime()
 	ps.Active = now.Sub(de.lastSendExt) < sessionActiveTimeout
 
-	if udpAddr, derpAddr, _ := de.addrForSendLocked(now, false); udpAddr.ap.IsValid() && !derpAddr.IsValid() {
+	udpAddr, derpAddr, _ := de.addrForSendLocked(now, false)
+	held := udpAddr == de.statusAddr && !now.After(de.statusUntil)
+	if udpAddr.ap.IsValid() && (!derpAddr.IsValid() || held) {
 		if udpAddr.vni.IsSet() {
 			ps.PeerRelay = udpAddr.String()
 		} else {
@@ -2302,6 +2538,7 @@ func (de *endpoint) stopAndReset() {
 		What: "stopAndReset-resetLocked",
 	})
 	de.resetLocked()
+	de.publishDirectPathLocked(false, false) // the removal's clear; the endpoint publishes nothing after it
 	if de.heartBeatTimer != nil {
 		de.heartBeatTimer.Stop()
 		de.heartBeatTimer = nil
@@ -2312,6 +2549,7 @@ func (de *endpoint) stopAndReset() {
 // DERP-only endpoint. It does not stop the endpoint's heartbeat
 // timer, if one is running.
 func (de *endpoint) resetLocked() {
+	de.stopLivenessLocked()
 	de.clearBestAddrLocked()
 	de.invalidateDiscoPathLocked()
 }
