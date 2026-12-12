@@ -1275,6 +1275,19 @@ var (
 )
 
 func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool) error {
+	return de.sendData(flow, buffs, offset, forceMirror, nil)
+}
+
+// sendTrain is send for a train of datagrams in one buffer. See [Conn.SendSegments].
+func (de *endpoint) sendTrain(flow int, tr *segTrain) error {
+	return de.sendData(flow, nil, packet.GeneveFixedHeaderLength, false, tr)
+}
+
+// sendData is the body of send and sendTrain. Exactly one of buffs and tr is
+// set. A train leaves as one GSO message when the best path allows it; on any
+// other path its datagrams are copied into separate buffers with
+// [segTrain.split], which then take the route buffs would.
+func (de *endpoint) sendData(flow int, buffs [][]byte, offset int, forceMirror bool, tr *segTrain) error {
 	de.mu.Lock()
 	if de.expired {
 		de.mu.Unlock()
@@ -1320,8 +1333,33 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 	}
 	var err error
+	numPackets, txBytes := len(buffs), 0
+	if tr != nil {
+		numPackets, txBytes = tr.datagrams(), len(tr.b)
+	}
+	// datagrams returns buffs, first copying tr into separate buffers if that
+	// is not done yet.
+	var split *splitBuffs
+	defer func() {
+		if split != nil {
+			split.release()
+		}
+	}()
+	datagrams := func() [][]byte {
+		if tr != nil && split == nil {
+			split = tr.split()
+			buffs = split.buffs
+		}
+		return buffs
+	}
 	if hasUDPTransport && udpAddr.ap.IsValid() {
-		_, err = de.c.sendUDPBatch(flow, udpAddr, buffs, offset)
+		sent := false
+		if tr != nil {
+			sent, err = de.c.sendUDPTrain(flow, udpAddr, tr)
+		}
+		if !sent {
+			_, err = de.c.sendUDPBatch(flow, udpAddr, datagrams(), offset)
+		}
 
 		// If the error is known to indicate that the endpoint is no longer
 		// usable, clear the endpoint statistics so that the next send will
@@ -1330,39 +1368,40 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 			de.noteBadEndpoint(udpAddr)
 		}
 
-		var txBytes int
-		for _, b := range buffs {
-			txBytes += len(b[offset:])
+		if tr == nil {
+			for _, b := range buffs {
+				txBytes += len(b[offset:])
+			}
 		}
 
 		switch {
 		case udpAddr.ap.Addr().Is4():
 			if udpAddr.vni.IsSet() {
-				de.c.metrics.outboundPacketsPeerRelayIPv4Total.Add(int64(len(buffs)))
+				de.c.metrics.outboundPacketsPeerRelayIPv4Total.Add(int64(numPackets))
 				de.c.metrics.outboundBytesPeerRelayIPv4Total.Add(int64(txBytes))
 			} else {
-				de.c.metrics.outboundPacketsIPv4Total.Add(int64(len(buffs)))
+				de.c.metrics.outboundPacketsIPv4Total.Add(int64(numPackets))
 				de.c.metrics.outboundBytesIPv4Total.Add(int64(txBytes))
 			}
 		case udpAddr.ap.Addr().Is6():
 			if udpAddr.vni.IsSet() {
-				de.c.metrics.outboundPacketsPeerRelayIPv6Total.Add(int64(len(buffs)))
+				de.c.metrics.outboundPacketsPeerRelayIPv6Total.Add(int64(numPackets))
 				de.c.metrics.outboundBytesPeerRelayIPv6Total.Add(int64(txBytes))
 			} else {
-				de.c.metrics.outboundPacketsIPv6Total.Add(int64(len(buffs)))
+				de.c.metrics.outboundPacketsIPv6Total.Add(int64(numPackets))
 				de.c.metrics.outboundBytesIPv6Total.Add(int64(txBytes))
 			}
 		}
 
 		// TODO(raggi): needs updating for accuracy, as in error conditions we may have partial sends.
 		if update := de.c.connCounter.Load(); err == nil && update != nil {
-			update(0, netip.AddrPortFrom(de.nodeAddr, 0), udpAddr.ap, len(buffs), txBytes, false)
+			update(0, netip.AddrPortFrom(de.nodeAddr, 0), udpAddr.ap, numPackets, txBytes, false)
 		}
 	}
 	if derpAddr.IsValid() {
 		allOk := true
 		var txBytes int
-		for _, buff := range buffs {
+		for _, buff := range datagrams() {
 			buff = buff[offset:]
 			const isDisco = false
 			const isGeneveEncap = false
@@ -1374,7 +1413,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		}
 
 		if update := de.c.connCounter.Load(); update != nil {
-			update(0, netip.AddrPortFrom(de.nodeAddr, 0), derpAddr, len(buffs), txBytes, false)
+			update(0, netip.AddrPortFrom(de.nodeAddr, 0), derpAddr, numPackets, txBytes, false)
 		}
 		if allOk {
 			return nil
