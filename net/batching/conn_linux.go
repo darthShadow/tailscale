@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"runtime"
@@ -336,6 +337,71 @@ retry:
 		return neterror.ErrUDPGSODisabled{OnLaddr: c.pc.LocalAddr().String(), RetryErr: err}
 	}
 	return err
+}
+
+var _ SegmentWriter = (*linuxBatchingConn)(nil)
+
+// WriteSegmentsTo implements [SegmentWriter]. It writes train as one message
+// with a single iovec and a UDP_SEGMENT control message, where WriteBatchTo
+// builds one iovec per datagram.
+func (c *linuxBatchingConn) WriteSegmentsTo(train []byte, segSize int, addr netip.AddrPort) (sent bool, err error) {
+	if segSize <= 0 || segSize > math.MaxUint16 || len(train) == 0 || !c.txOffload.Load() {
+		return false, nil
+	}
+	if c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load() {
+		// The workaround appends a sentinel datagram when every datagram has
+		// the same length. Leave that to coalesceMessages.
+		return false, nil
+	}
+	maxPayloadLen := maxIPv6PayloadLen
+	if addr.Addr().Unmap().Is4() {
+		maxPayloadLen = maxIPv4PayloadLen
+	}
+	segments := (len(train) + segSize - 1) / segSize
+	if segments > udpSegmentMaxDatagrams || len(train) > maxPayloadLen {
+		return false, nil
+	}
+
+	batch := c.getMsgsBatch()
+	usedMsgs := 1
+	defer func() { c.putMsgsBatch(batch, usedMsgs) }()
+	// This mirrors the address handling in WriteBatchTo.
+	if addr.Addr().Is6() {
+		as16 := addr.Addr().As16()
+		copy(batch.writeBatchToUDPAddr.IP, as16[:])
+		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
+	} else {
+		as4 := addr.Addr().As4()
+		copy(batch.writeBatchToUDPAddr.IP, as4[:])
+		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
+	}
+	batch.writeBatchToUDPAddr.Port = int(addr.Port())
+	batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
+
+	msg := &batch.msgs[0]
+	msg.Buffers[0] = train
+	msg.Addr = batch.writeBatchToUDPAddr
+	msg.OOB = msg.OOB[:0]
+	if segments > 1 {
+		setGSOSizeInControl(&msg.OOB, uint16(segSize))
+	}
+	err = c.writeBatch(batch.msgs[:1])
+	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
+		c.txOffload.Store(false)
+		// Send each datagram as its own message, a slice of train, so the
+		// retry copies nothing.
+		for i := range segments {
+			m := &batch.msgs[i]
+			m.Buffers = m.Buffers[:1]
+			m.Buffers[0] = train[i*segSize : min((i+1)*segSize, len(train))]
+			m.Addr = batch.writeBatchToUDPAddr
+			m.OOB = m.OOB[:0]
+		}
+		usedMsgs = segments
+		retryErr := c.writeBatch(batch.msgs[:segments])
+		return true, neterror.ErrUDPGSODisabled{OnLaddr: c.pc.LocalAddr().String(), RetryErr: retryErr}
+	}
+	return true, err
 }
 
 func (c *linuxBatchingConn) SyscallConn() (syscall.RawConn, error) {
