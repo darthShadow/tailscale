@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/net/batching"
 	"tailscale.com/net/netaddr"
+	"tailscale.com/net/neterror"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/sockopts"
 	"tailscale.com/syncs"
@@ -121,6 +123,12 @@ func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn
 //
 // Flow pins the write to one of c's sockets; see [Conn.SendTo].
 //
+// buffs may hold any number of datagrams, as a train that leaves as separate
+// datagrams does. They are written in batches of at most
+// [batching.MaximumWriteBatchSize]. A batch during which the socket turns UDP
+// GSO off does not stop the ones after it: its [neterror.ErrUDPGSODisabled] is
+// returned once they are written.
+//
 // WriteWireGuardBatchTo assumes buffs are WireGuard packets, which is notable
 // for Geneve encapsulation: Geneve protocol is set to [packet.GeneveProtocolWireGuard],
 // and the control bit is left unset.
@@ -128,6 +136,23 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 	if offset != packet.GeneveFixedHeaderLength {
 		return fmt.Errorf("RebindingUDPConn.WriteWireGuardBatchTo: [unexpected] offset (%d) != Geneve header length (%d)", offset, packet.GeneveFixedHeaderLength)
 	}
+	var disabled error
+	for batch := range slices.Chunk(buffs, batching.MaximumWriteBatchSize) {
+		err := c.writeBatch(flow, batch, addr, offset)
+		if onlyTurnedGSOOff(err) {
+			disabled = err
+			continue
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return disabled
+}
+
+// writeBatch writes one batch. A write that fails on a socket a rebind has
+// replaced is made again on the new one.
+func (c *RebindingUDPConn) writeBatch(flow int, buffs [][]byte, addr epAddr, offset int) error {
 	gh := packet.GeneveHeader{
 		Protocol: packet.GeneveProtocolWireGuard,
 		VNI:      addr.vni,
@@ -151,13 +176,20 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 		}
 		err := b.WriteBatchTo(buffs, addr.ap, gh, offset)
 		if err != nil {
-			if pconn != c.currentConn(i) {
+			if pconn != c.currentConn(i) && !onlyTurnedGSOOff(err) {
 				continue
 			}
 			return err
 		}
 		return err
 	}
+}
+
+// onlyTurnedGSOOff reports whether err says only that the socket turned UDP GSO
+// off: what was being written did leave, so it must not be written again.
+func onlyTurnedGSOOff(err error) bool {
+	errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err)
+	return ok && errGSO.RetryErr == nil
 }
 
 // ReadBatch is an alias for [batching.Conn.ReadBatch] with fallback to single
