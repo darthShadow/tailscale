@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -82,7 +83,7 @@ type endpoint struct {
 	// mu protects all following fields.
 	mu syncs.Mutex // Lock ordering: Conn.mu, then endpoint.mu
 
-	heartBeatTimer            *time.Timer    // nil when idle
+	heartBeatTimer            *time.Timer    // nil while not armed; set only by armHeartbeatLocked
 	lastSendExt               mono.Time      // last time there were outgoing packets sent to this peer from an external trigger (e.g. wireguard-go or disco pingCLI)
 	lastSendAny               mono.Time      // last time there were outgoing packets sent this peer from any trigger, internal or external to magicsock
 	lastFullPing              mono.Time      // last time we pinged all disco or wireguard only endpoints
@@ -91,10 +92,43 @@ type endpoint struct {
 
 	bestAddr           addrQuality // best non-DERP path; zero if none; mutate via setBestAddrLocked()
 	bestAddrAt         mono.Time   // time best address re-confirmed
+	bestAddrSince      mono.Time   // when bestAddr last changed to its current address; zero if none
 	trustBestAddrUntil mono.Time   // time when bestAddr expires
+	freshAfter         mono.Time   // earliest ping whose pong may validate the current recovery episode
+	lastSendData       mono.Time   // last outgoing data packet, excluding disco pings
 	sentPing           map[stun.TxID]sentPing
 	endpointState      map[netip.AddrPort]*endpointState // netip.AddrPort type for key (instead of [epAddr]) as [endpointState] is irrelevant for Geneve-encapsulated paths
 	isCallMeMaybeEP    map[netip.AddrPort]bool
+
+	// liveUntil is, under DirectPathRecovery, when the silence window of a direct
+	// bestAddr ends: directPathSilenceWindow after its last accepted direct pong.
+	// Zero means no window is open. Only handlePongConnLocked,
+	// refreshFromLatePongLocked, onSilenceExpiry and stopLivenessLocked write it.
+	// livenessTimer fires onSilenceExpiry at liveUntil.
+	liveUntil     mono.Time
+	livenessTimer *time.Timer
+
+	// pathDisco is the disco key of the last direct pong that trusted bestAddr.
+	// publishDirectPathLocked reports it for the trusted address.
+	pathDisco key.DiscoPublic
+
+	// published is the last direct path that publishDirectPathLocked passed to
+	// Options.DirectPathFunc; the zero value means none or cleared.
+	published DirectPath
+
+	// heartbeatGen counts the arms and stops of heartBeatTimer. A callback that
+	// carries an older count does nothing.
+	heartbeatGen uint64
+	// idleBackoff is, under DirectPathRecovery, the nominal probe delay of a
+	// peer with neither a trusted direct path nor recent data. Zero means the
+	// next such delay starts the backoff again.
+	idleBackoff time.Duration
+	// lastCallMeMaybe is when sendDiscoPingsLocked last asked the peer to call
+	// back; zero if not since the last disco reset.
+	lastCallMeMaybe mono.Time
+	// removed marks an endpoint that peerMap has dropped: its heartbeat timer
+	// is never armed again.
+	removed bool
 
 	// The following fields are related to the new "silent disco"
 	// implementation that's a WIP as of 2022-10-20.
@@ -107,6 +141,282 @@ type endpoint struct {
 	relayCapable    bool // whether the node is capable of speaking via a [tailscale.com/net/udprelay.Server]
 }
 
+// Under Options.DirectPathRecovery one timer per peer probes its direct path.
+// Each delay is drawn uniformly within a fifth of its nominal value, so peers
+// that started together do not keep probing together.
+const (
+	// directPathActiveInterval is the probe cadence of a trusted path whose
+	// peer has recent data. A path that has been silent for its cadence plus
+	// this long is suspect.
+	directPathActiveInterval = 250 * time.Millisecond
+	// directPathIdleInterval is the probe cadence of a trusted path without
+	// recent data and of a peer with recent data but no trusted path. It is
+	// also the first step of the backoff of a peer with neither, which
+	// discoPingInterval caps.
+	directPathIdleInterval = 500 * time.Millisecond
+	// directPathSuspectInterval is the retry cadence of a suspect path.
+	directPathSuspectInterval = 150 * time.Millisecond
+	// directPathLateReplyHorizon is how long after its ping a reply can still
+	// renew a live path.
+	directPathLateReplyHorizon = 15 * time.Second
+)
+
+// directPathSilenceWindow is how long, under Options.DirectPathRecovery, a
+// direct best address stays trusted after its last accepted direct pong. A
+// path that stays silent that long is treated as lost whatever its round-trip
+// time, and any reply that arrives within the window keeps it, so a path whose
+// replies are delayed by a deep queue survives while a dead one is withdrawn
+// within the window.
+const directPathSilenceWindow = 2500 * time.Millisecond
+
+// publishCause is why a mutator calls publishDirectPathLocked.
+type publishCause uint8
+
+const (
+	// causeMutation is any mutator other than a direct pong for the best address.
+	causeMutation publishCause = iota
+	// causeDirectPong is a direct pong for the best address: fresh evidence that it works.
+	causeDirectPong
+)
+
+// publishDirectPathLocked passes the endpoint's direct path to
+// Options.DirectPathFunc. Each mutator calls it once, at the end of its de.mu
+// critical section, so the function sees the final state; the nested helpers
+// (revalidateLocked, clearBestAddrLocked, setBestAddrLocked,
+// deleteEndpointLocked) never call it.
+//
+// The value is the trusted direct best address, else zero. DirectPath.Hold is
+// never set. A trusted address is published only when cause is causeDirectPong:
+// a direct pong for the best address is the one event that is fresh evidence it
+// works, so any other mutator leaves a trusted path as it was published. Zero (a
+// clear) is published only when the last published value is not zero, so an
+// endpoint that was removed, or never had a path, stays quiet. changed is
+// DirectPath.Changed of a trusted value.
+//
+// Under DirectPathRecovery the published ValidUntil is the end of the silence
+// window, never later than the trust bound (directValidUntilLocked). When it
+// passes, onSilenceExpiry publishes the clear, whether or not the peer has
+// recent data. Readers compare ValidUntil with mono.Now() and do not wait for
+// it.
+//
+// de.mu must be held.
+func (de *endpoint) publishDirectPathLocked(cause publishCause, changed bool) {
+	publish := de.c.directPathFunc
+	if publish == nil {
+		return
+	}
+	now := mono.Now()
+	var path DirectPath
+	switch {
+	case de.isWireguardOnly:
+		// A WireGuard-only peer has no disco key, so nothing validated its path.
+	case de.directTrustedLocked(now):
+		if cause != causeDirectPong {
+			return
+		}
+		path = DirectPath{
+			Addr: de.bestAddr.ap, Disco: de.pathDisco, ValidUntil: de.directValidUntilLocked(), Changed: changed,
+			Latency: de.bestAddr.latency,
+		}
+	default:
+		// No trusted direct address: path stays zero, a clear.
+	}
+	if !path.Addr.IsValid() && !de.published.Addr.IsValid() {
+		return
+	}
+	de.published = path
+	publish(de.publicKey, path)
+}
+
+func (de *endpoint) dataActiveLocked(now mono.Time) bool {
+	return !de.lastSendData.IsZero() && now.Sub(de.lastSendData) < 5*time.Second
+}
+
+func (de *endpoint) recoveryEpisodeRetryLocked(now mono.Time) bool {
+	return de.bestAddrAt.Before(de.freshAfter) && now.Sub(de.freshAfter) < 5*time.Second
+}
+
+// recoveryDirectLocked reports whether the silence window, not trustBestAddrUntil,
+// decides if bestAddr is trusted: DirectPathRecovery is on and bestAddr is a
+// direct address of a peer that has a disco key. A UDP peer relay address and a
+// WireGuard-only peer keep upstream's trust bound.
+//
+// de.mu must be held.
+func (de *endpoint) recoveryDirectLocked() bool {
+	return de.c.directPathRecovery && !de.isWireguardOnly && de.bestAddr.isDirect()
+}
+
+// directValidUntilLocked is the instant before which a direct bestAddr counts as
+// trusted. Under DirectPathRecovery that is the end of the silence window, never
+// later than trustBestAddrUntil, and zero while no window is open; otherwise it
+// is trustBestAddrUntil.
+//
+// It only reads state. de.mu must be held.
+func (de *endpoint) directValidUntilLocked() mono.Time {
+	if !de.recoveryDirectLocked() {
+		return de.trustBestAddrUntil
+	}
+	if de.liveUntil.IsZero() {
+		return 0
+	}
+	return min(de.liveUntil, de.trustBestAddrUntil)
+}
+
+// bestAddrTrustedLocked reports whether bestAddr is trusted at now. Under
+// DirectPathRecovery a direct bestAddr is trusted strictly before its valid-until
+// instant, so now == the deadline is untrusted at every site. Any other bestAddr
+// is trusted strictly before trustBestAddrUntil, as upstream's now.Before check.
+//
+// It only reads state: a delayed onSilenceExpiry does not change the answer.
+// de.mu must be held.
+func (de *endpoint) bestAddrTrustedLocked(now mono.Time) bool {
+	return now.Before(de.directValidUntilLocked())
+}
+
+// bestAddrUntrustedLocked reports whether bestAddr is untrusted at now. It is the
+// negation of bestAddrTrustedLocked under DirectPathRecovery for a direct
+// bestAddr. Otherwise it is upstream's now.After(trustBestAddrUntil), so the
+// sites that treat the trust bound itself as still trusted keep doing so.
+//
+// de.mu must be held.
+func (de *endpoint) bestAddrUntrustedLocked(now mono.Time) bool {
+	if de.recoveryDirectLocked() {
+		return !now.Before(de.directValidUntilLocked())
+	}
+	return now.After(de.trustBestAddrUntil)
+}
+
+// directTrustedLocked reports whether bestAddr is a direct address that is
+// trusted at now.
+//
+// de.mu must be held.
+func (de *endpoint) directTrustedLocked(now mono.Time) bool {
+	return de.bestAddr.isDirect() && de.bestAddrTrustedLocked(now)
+}
+
+// effectiveFreshAfterLocked is freshAfter with an elapsed silence window folded
+// in. A direct bestAddr whose window has ended makes pings sent before the end
+// too old to renew it, even while onSilenceExpiry has not yet run to say so.
+//
+// de.mu must be held.
+func (de *endpoint) effectiveFreshAfterLocked(now mono.Time) mono.Time {
+	if !de.liveUntil.IsZero() && !now.Before(de.liveUntil) && de.recoveryDirectLocked() {
+		return max(de.freshAfter, de.liveUntil)
+	}
+	return de.freshAfter
+}
+
+// consumeElapsedSilenceLocked moves an elapsed silence window into freshAfter.
+// Every site that stops the window or replaces bestAddr calls it first, so a
+// pong to a ping sent before the window ended cannot renew a path whose window
+// ended whichever mutator wins the race with onSilenceExpiry.
+//
+// de.mu must be held.
+func (de *endpoint) consumeElapsedSilenceLocked(now mono.Time) {
+	if ef := de.effectiveFreshAfterLocked(now); ef.After(de.freshAfter) {
+		de.freshAfter = ef
+	}
+}
+
+// revalidateLocked expires trust while retaining the current path and its
+// latency, and pings targets. The caller has ended the silence window and opens
+// the recovery episode by moving freshAfter to now.
+//
+// de.mu must be held.
+func (de *endpoint) revalidateLocked(now mono.Time, targets iter.Seq[netip.AddrPort]) {
+	de.trustBestAddrUntil = now
+	de.pingCandidatesLocked(now, targets)
+}
+
+// pingCandidatesLocked sends a discovery ping to each target that has an
+// endpointState, ahead of its usual ping spacing. It changes no trust, window or
+// episode state and publishes nothing: the callers decide what the pings mean. A
+// new peer endpoint says nothing against the path in use, so it only pings; a
+// reply from the current path renews its window, a path that has gone silent
+// still ends at liveUntil, and a candidate that is not betterAddr takes over then.
+//
+// de.mu must be held.
+func (de *endpoint) pingCandidatesLocked(now mono.Time, targets iter.Seq[netip.AddrPort]) {
+	for addr := range targets {
+		if st := de.endpointState[addr]; st != nil {
+			st.lastPing = 0
+			de.startDiscoPingLocked(epAddr{ap: addr}, now, pingDiscovery, 0, nil)
+		}
+	}
+}
+
+// stopLivenessLocked ends the silence window: it folds an elapsed window into
+// freshAfter, stops the timer and zeroes liveUntil. Call it before anything
+// that clears or replaces bestAddr while that still names the window's address.
+//
+// de.mu must be held.
+func (de *endpoint) stopLivenessLocked() {
+	de.consumeElapsedSilenceLocked(mono.Now())
+	de.liveUntil = 0
+	if de.livenessTimer != nil {
+		de.livenessTimer.Stop()
+		de.livenessTimer = nil
+	}
+}
+
+// armSilenceTimerLocked replaces the silence timer with one that calls
+// onSilenceExpiry(addr, deadline) at deadline. The callback checks the pair
+// against the current state, so a timer that fired while a newer pong replaced it
+// does nothing. Sending data touches no timer.
+//
+// de.mu must be held.
+func (de *endpoint) armSilenceTimerLocked(addr epAddr, now, deadline mono.Time) {
+	if de.livenessTimer != nil {
+		de.livenessTimer.Stop()
+	}
+	de.livenessTimer = time.AfterFunc(deadline.Sub(now), func() { de.onSilenceExpiry(addr, deadline) })
+}
+
+// onSilenceExpiry ends a silence window at deadline. It is the only function that
+// ends a window because of silence, so the read-only trust checks never write.
+// A timer that a later pong, a clear or a rebind replaced finds liveUntil or
+// bestAddr changed and does nothing.
+//
+// It ends the trust and publishes the clear. For a peer that may be probed it
+// then pings every candidate at once. It arms no probe timer, because one is
+// already running: only a reply to a ping opens a window, and whatever pings
+// such a peer, or lets it be probed again, leaves the timer armed. stopAndReset,
+// which stops the timer, also drops the outstanding pings. A peer with recent
+// data also asks for new STUN endpoints; an idle one does not, so many idle
+// peers losing their paths cause no burst of STUN.
+func (de *endpoint) onSilenceExpiry(addr epAddr, deadline mono.Time) {
+	de.mu.Lock()
+	if !de.c.directPathRecovery || de.liveUntil != deadline || de.bestAddr.epAddr != addr {
+		de.mu.Unlock()
+		return
+	}
+	if de.livenessTimer != nil {
+		de.livenessTimer.Stop()
+		de.livenessTimer = nil
+	}
+	de.liveUntil = 0
+	if de.trustBestAddrUntil.After(deadline) {
+		de.trustBestAddrUntil = deadline
+	}
+	de.freshAfter = max(de.freshAfter, deadline)
+	de.idleBackoff = 0
+	de.publishDirectPathLocked(causeMutation, false)
+	if !de.canDirectPathProbeLocked() {
+		de.mu.Unlock()
+		return
+	}
+	now := mono.Now()
+	active := de.dataActiveLocked(now)
+	if active {
+		de.c.logf("magicsock: disco: node %v revalidate (liveness)", de.publicKey.ShortString())
+	}
+	de.pingCandidatesLocked(now, maps.Keys(de.endpointState))
+	de.mu.Unlock()
+	if active {
+		go de.c.ReSTUN("direct-path-lost")
+	}
+}
+
 // udpRelayEndpointReady determines whether the given relay [addrQuality] should
 // be installed as de.bestAddr. It is only called by [relayManager] once it has
 // determined maybeBest is functional via [disco.Pong] reception.
@@ -114,7 +424,7 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 	now := mono.Now()
-	curBestAddrTrusted := now.Before(de.trustBestAddrUntil)
+	curBestAddrTrusted := de.bestAddrTrustedLocked(now)
 	sameRelayServer := de.bestAddr.vni.IsSet() && maybeBest.relayServerDisco.Compare(de.bestAddr.relayServerDisco) == 0
 
 	if !curBestAddrTrusted ||
@@ -134,10 +444,22 @@ func (de *endpoint) udpRelayEndpointReady(maybeBest addrQuality) {
 		de.setBestAddrLocked(maybeBest)
 		de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
 	}
+	de.publishDirectPathLocked(causeMutation, false)
 }
 
 func (de *endpoint) setBestAddrLocked(v addrQuality) {
+	if v.vni.IsSet() {
+		// A relay takes the best address: the silence window of the direct
+		// address it replaces ends, so the publication that follows is a clear.
+		// stopLivenessLocked reads bestAddr, so it runs before the assignment.
+		de.stopLivenessLocked()
+	}
 	if v.epAddr != de.bestAddr.epAddr {
+		if v.ap.IsValid() {
+			de.bestAddrSince = mono.Now()
+		} else {
+			de.bestAddrSince = 0
+		}
 		de.probeUDPLifetime.resetCycleEndpointLocked()
 
 		// Reaching here, if we are upgrading from an invalid (missing) address
@@ -445,6 +767,12 @@ type sentPing struct {
 	purpose discoPingPurpose
 	size    int                    // size of the disco message
 	resCB   *pingResultAndCallback // or nil for internal use
+
+	// refreshOnly is set under DirectPathRecovery when the ping timed out on a
+	// live direct path: the entry stays until trustUDPAddrDuration after it was
+	// sent so a late reply still renews the path, and it never calls resCB. See
+	// discoPingTimeout.
+	refreshOnly bool
 }
 
 // endpointState is some state and history for a specific endpoint of
@@ -544,7 +872,12 @@ func (st *endpointState) addPongReplyLocked(r pongReply) {
 	st.recentPong = i
 }
 
-func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) {
+// deleteEndpointLocked reports whether it deletes ep. Recovery retains the
+// current best for probing until the upstream ping timeout clears it.
+func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) bool {
+	if de.c.directPathRecovery && de.bestAddr.epAddr == (epAddr{ap: ep}) {
+		return false
+	}
 	de.debugUpdates.Add(EndpointChange{
 		When: time.Now(),
 		What: "deleteEndpointLocked-" + why,
@@ -560,6 +893,7 @@ func (de *endpoint) deleteEndpointLocked(why string, ep netip.AddrPort) {
 		})
 		de.setBestAddrLocked(addrQuality{})
 	}
+	return true
 }
 
 // initFakeUDPAddr populates fakeWGAddr with a globally unique fake UDPAddr.
@@ -635,7 +969,7 @@ func (de *endpoint) DstToBytes() []byte  { return packIPPort(de.fakeWGAddr) }
 func (de *endpoint) addrForSendLocked(now mono.Time, forceMirror bool) (udpAddr epAddr, derpAddr netip.AddrPort, sendWGPing bool) {
 	udpAddr = de.bestAddr.epAddr
 
-	if udpAddr.ap.IsValid() && !now.After(de.trustBestAddrUntil) && !forceMirror {
+	if udpAddr.ap.IsValid() && !de.bestAddrUntrustedLocked(now) && !forceMirror {
 		return udpAddr, netip.AddrPort{}, false
 	}
 
@@ -728,7 +1062,7 @@ func (de *endpoint) addrForPingSizeLocked(now mono.Time, size int) (udpAddr epAd
 	mtuOk := requestedMTU <= pathMTU
 
 	if udpAddr.ap.IsValid() && mtuOk {
-		if !now.After(de.trustBestAddrUntil) {
+		if !de.bestAddrUntrustedLocked(now) {
 			return udpAddr, netip.AddrPort{}
 		}
 		// We had a bestAddr with large enough MTU but it expired, so
@@ -817,7 +1151,7 @@ func (de *endpoint) scheduleHeartbeatForLifetimeLocked(after time.Duration, via 
 // has been inactive for a duration that is within the error bounds for current
 // lifetime probing cliff. Alternatively it may reschedule itself into the
 // future, which is one of three scheduling sources. The other scheduling
-// sources are de.heartbeat() and de.probeUDPLifetimeCliffDoneLocked().
+// sources are de.runHeartbeat() and de.probeUDPLifetimeCliffDoneLocked().
 func (de *endpoint) heartbeatForLifetime() {
 	de.mu.Lock()
 	defer de.checkExitNodeResponsiveness()
@@ -827,7 +1161,7 @@ func (de *endpoint) heartbeatForLifetime() {
 	if p == nil || p.timer == nil {
 		// We raced with a code path trying to p.timer.Stop() us. Give up early
 		// in the interest of simplicity. If p.timer.Stop() happened in
-		// de.heartbeat() presumably because of recent packets in/out we *could*
+		// de.runHeartbeat() presumably because of recent packets in/out we *could*
 		// still probe here, and it would be meaningful, but the time logic
 		// below would reschedule as-is.
 		return
@@ -854,7 +1188,7 @@ func (de *endpoint) heartbeatForLifetime() {
 		} else {
 			// We need to wait longer before sending a ping. This can happen for
 			// a number of reasons, which are described in more detail in
-			// de.heartbeat().
+			// de.runHeartbeat().
 			de.scheduleHeartbeatForLifetimeLocked(delta, heartbeatForLifetimeViaSelf)
 			return
 		}
@@ -868,24 +1202,211 @@ func (de *endpoint) heartbeatForLifetime() {
 	de.startDiscoPingLocked(de.bestAddr.epAddr, mono.Now(), pingHeartbeatForUDPLifetime, 0, nil)
 }
 
-// heartbeat is called every heartbeatInterval to keep the best UDP path alive,
-// kick off discovery of other paths, or schedule the probing of UDP path
-// lifetime on the tail end of an active session.
-func (de *endpoint) heartbeat() {
+// canDirectPathProbeLocked reports whether the peer may be probed under
+// DirectPathRecovery, which it never may while the Conn has no private key. It
+// gates the probe timer, the pings when a silence window ends and the pings to an
+// endpoint that the network map or an incoming ping brings. A rebind, a data
+// send, a CLI ping and a CallMeMaybe ping without asking it.
+//
+// de.mu must be held.
+func (de *endpoint) canDirectPathProbeLocked() bool {
+	return de.c.directPathRecovery && de.c.havePrivateKey.Load() && hasUDPTransport &&
+		!de.isWireguardOnly && !de.expired && !de.heartbeatDisabled && !de.removed && !de.c.closing.Load()
+}
+
+// armHeartbeatLocked replaces heartBeatTimer with one that runs a heartbeat
+// after d, so an endpoint never has two. It does nothing for a removed endpoint.
+//
+// de.mu must be held.
+func (de *endpoint) armHeartbeatLocked(d time.Duration) {
+	if de.removed {
+		return
+	}
+	de.stopHeartbeatLocked()
+	gen := de.heartbeatGen
+	de.heartBeatTimer = time.AfterFunc(d, func() { de.runHeartbeat(gen) })
+}
+
+// stopHeartbeatLocked stops heartBeatTimer. It also turns a callback that has
+// already fired and is waiting for de.mu into a no-op.
+//
+// de.mu must be held.
+func (de *endpoint) stopHeartbeatLocked() {
+	de.heartbeatGen++
+	if de.heartBeatTimer != nil {
+		de.heartBeatTimer.Stop()
+		de.heartBeatTimer = nil
+	}
+}
+
+// markRemoved retires an endpoint that peerMap is dropping, so a caller that
+// still holds it cannot arm its timer again. stopAndReset does not: it also
+// runs on endpoints that stay in peerMap.
+func (de *endpoint) markRemoved() {
 	de.mu.Lock()
+	defer de.mu.Unlock()
+	de.removed = true
+	de.stopHeartbeatLocked()
+}
+
+// jitterDuration returns d moved uniformly by up to a fifth either way.
+func jitterDuration(d time.Duration) time.Duration {
+	span := d / 5                      //nolint:mnd // a fifth: the +/-20% jitter
+	return d - span + rand.N(2*span+1) //nolint:gosec // timer jitter needs no secure randomness
+}
+
+// nextDirectPathProbeIntervalLocked returns the jittered delay until the next
+// probe and advances idleBackoff. A trusted path is probed at the active or idle
+// cadence, or at the suspect cadence once it has been silent too long. With no
+// trusted path, a peer with recent data is probed at the idle cadence and any
+// other peer backs off.
+//
+// de.mu must be held.
+func (de *endpoint) nextDirectPathProbeIntervalLocked(now mono.Time) time.Duration {
+	active := de.dataActiveLocked(now)
+	switch {
+	case de.directTrustedLocked(now):
+		de.idleBackoff = 0
+		steady := directPathIdleInterval
+		if active {
+			steady = directPathActiveInterval
+		}
+		if now.Sub(de.bestAddrAt) >= steady+directPathActiveInterval {
+			return jitterDuration(directPathSuspectInterval)
+		}
+		return jitterDuration(steady)
+	case active:
+		de.idleBackoff = 0
+		return jitterDuration(directPathIdleInterval)
+	default:
+		de.idleBackoff = min(max(2*de.idleBackoff, directPathIdleInterval), discoPingInterval)
+		return jitterDuration(de.idleBackoff)
+	}
+}
+
+// rearmDirectPathProbeLocked arms the probe timer at the delay the endpoint's
+// state calls for now, if the peer may be probed.
+//
+// de.mu must be held.
+func (de *endpoint) rearmDirectPathProbeLocked(now mono.Time) {
+	if de.canDirectPathProbeLocked() {
+		de.armHeartbeatLocked(de.nextDirectPathProbeIntervalLocked(now))
+	}
+}
+
+// syncDirectPathProbeLocked makes the probe timer match whether the peer may be
+// probed: it stops the timer if not, and arms it if it is not running. It does
+// nothing without DirectPathRecovery.
+//
+// de.mu must be held.
+func (de *endpoint) syncDirectPathProbeLocked() {
+	switch {
+	case !de.c.directPathRecovery:
+	case !de.canDirectPathProbeLocked():
+		de.stopHeartbeatLocked()
+	case de.heartBeatTimer == nil:
+		de.rearmDirectPathProbeLocked(mono.Now())
+	default: // it is running, as it should be
+	}
+}
+
+// wakeDirectPathProbeLocked is for an event that says the peer may be reachable
+// again. It ends an idle backoff, arms the timer if it is not running, and pulls
+// a backed-off delay in to directPathIdleInterval. A timer already running at
+// that cadence or faster is not pushed back.
+//
+// de.mu must be held.
+func (de *endpoint) wakeDirectPathProbeLocked(now mono.Time) {
+	if !de.canDirectPathProbeLocked() {
+		return
+	}
+	backedOff := de.idleBackoff > directPathIdleInterval
+	de.idleBackoff = 0
+	switch {
+	case de.heartBeatTimer == nil:
+		de.rearmDirectPathProbeLocked(now)
+	case backedOff:
+		de.armHeartbeatLocked(jitterDuration(directPathIdleInterval))
+	default: // it is already running fast enough
+	}
+}
+
+// probeDirectPathLocked is one tick of the probe timer under DirectPathRecovery:
+// it sends the tick's pings and arms the next one, for as long as the peer may
+// be probed, however long ago it last sent anything.
+//
+// de.mu must be held.
+func (de *endpoint) probeDirectPathLocked() {
+	if !de.canDirectPathProbeLocked() {
+		return
+	}
+	now := mono.Now()
+	if de.directTrustedLocked(now) {
+		de.startDiscoPingLocked(de.bestAddr.epAddr, now, pingHeartbeat, 0, nil)
+		if de.wantFullPingLocked(now) {
+			de.sendDiscoPingsLocked(now, true)
+		}
+	} else {
+		de.probeUntrustedPathLocked(now)
+	}
+	de.rearmDirectPathProbeLocked(now)
+}
+
+// probeUntrustedPathLocked sends a tick's pings while no direct address is
+// trusted. It keeps a trusted UDP peer relay path alive and pings every
+// candidate. Once discoPingInterval has passed since the peer was last asked to
+// call back, it asks again: neither steady sends nor other recent pings can put
+// that off.
+//
+// de.mu must be held.
+func (de *endpoint) probeUntrustedPathLocked(now mono.Time) {
+	if de.bestAddr.vni.IsSet() && de.bestAddrTrustedLocked(now) {
+		de.startDiscoPingLocked(de.bestAddr.epAddr, now, pingHeartbeat, 0, nil)
+	}
+	if de.lastCallMeMaybe.IsZero() || now.Sub(de.lastCallMeMaybe) >= discoPingInterval {
+		for _, st := range de.endpointState {
+			st.lastPing = 0
+		}
+		de.sendDiscoPingsLocked(now, true)
+	} else {
+		de.pingCandidatesLocked(now, maps.Keys(de.endpointState))
+	}
+	if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
+		de.discoverUDPRelayPathsLocked(now)
+	}
+}
+
+// runHeartbeat keeps the best UDP path alive, kicks off discovery of other
+// paths, or schedules the probing of UDP path lifetime on the tail end of an
+// active session. Without DirectPathRecovery it runs every heartbeatInterval
+// while the session is active; with it, probeDirectPathLocked sets the pace.
+// gen is the heartbeatGen its timer was armed under: a callback that another arm
+// or stop has replaced does nothing.
+func (de *endpoint) runHeartbeat(gen uint64) {
+	de.mu.Lock()
+	if gen != de.heartbeatGen {
+		de.mu.Unlock()
+		return
+	}
 	// Record endpoint state, unlock, then inspect WireGuard counters.
 	defer de.checkExitNodeResponsiveness()
 	defer de.mu.Unlock()
 	defer de.reportExitNodeHeartbeatStateLocked()
+	defer de.publishDirectPathLocked(causeMutation, false) // sendDiscoPingsLocked can delete the best address
 
 	if de.probeUDPLifetime != nil && de.probeUDPLifetime.timer != nil {
 		de.probeUDPLifetime.timer.Stop()
 		de.probeUDPLifetime.timer = nil
 	}
-	de.heartBeatTimer = nil
+	de.stopHeartbeatLocked()
 
 	if de.heartbeatDisabled {
 		// If control override to disable heartBeatTimer set, return early.
+		return
+	}
+
+	if de.c.directPathRecovery {
+		de.probeDirectPathLocked()
 		return
 	}
 
@@ -942,7 +1463,7 @@ func (de *endpoint) heartbeat() {
 		de.discoverUDPRelayPathsLocked(now)
 	}
 
-	de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
+	de.armHeartbeatLocked(heartbeatInterval)
 }
 
 // setHeartbeatDisabled sets heartbeatDisabled to the provided value.
@@ -950,13 +1471,17 @@ func (de *endpoint) setHeartbeatDisabled(v bool) {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 	de.heartbeatDisabled = v
+	// Re-enabled, the peer's probe timer is armed, and no ping is sent here;
+	// disabled, the timer stops. Both do nothing without DirectPathRecovery.
+	de.wakeDirectPathProbeLocked(mono.Now())
+	de.syncDirectPathProbeLocked()
 }
 
 // discoverUDPRelayPathsLocked starts UDP relay path discovery.
 func (de *endpoint) discoverUDPRelayPathsLocked(now mono.Time) {
 	de.lastUDPRelayPathDiscovery = now
 	lastBest := de.bestAddr
-	lastBestIsTrusted := mono.Now().Before(de.trustBestAddrUntil)
+	lastBestIsTrusted := de.bestAddrTrustedLocked(mono.Now())
 	de.c.relayManager.startUDPRelayPathDiscoveryFor(de, lastBest, lastBestIsTrusted)
 }
 
@@ -977,7 +1502,7 @@ func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
 	if !de.relayCapable {
 		return false
 	}
-	if de.bestAddr.isDirect() && now.Before(de.trustBestAddrUntil) {
+	if de.directTrustedLocked(now) {
 		return false
 	}
 	if !de.lastUDPRelayPathDiscovery.IsZero() && now.Sub(de.lastUDPRelayPathDiscovery) < discoverUDPRelayPathsInterval {
@@ -990,7 +1515,7 @@ func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {
 	//  relay path and never come back. They are dependent on the remote side
 	//  regularly TX'ing CallMeMaybeVia, which currently only happens as part
 	//  of full UDP relay path discovery.
-	if now.After(de.trustBestAddrUntil) {
+	if de.bestAddrUntrustedLocked(now) {
 		return true
 	}
 	if !de.lastUDPRelayPathDiscovery.IsZero() && now.Sub(de.lastUDPRelayPathDiscovery) >= upgradeUDPRelayInterval {
@@ -1010,7 +1535,7 @@ func (de *endpoint) wantFullPingLocked(now mono.Time) bool {
 	if !de.bestAddr.isDirect() || de.lastFullPing.IsZero() {
 		return true
 	}
-	if now.After(de.trustBestAddrUntil) {
+	if de.bestAddrUntrustedLocked(now) {
 		return true
 	}
 	if de.bestAddr.latency <= goodEnoughLatency {
@@ -1024,8 +1549,25 @@ func (de *endpoint) wantFullPingLocked(now mono.Time) bool {
 
 func (de *endpoint) noteTxActivityExtTriggerLocked(now mono.Time) {
 	de.lastSendExt = now
-	if hasUDPTransport && de.heartBeatTimer == nil && !de.heartbeatDisabled {
-		de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
+	if de.heartBeatTimer != nil {
+		return
+	}
+	if de.c.directPathRecovery {
+		de.rearmDirectPathProbeLocked(now)
+	} else if hasUDPTransport && !de.heartbeatDisabled {
+		de.armHeartbeatLocked(heartbeatInterval)
+	}
+}
+
+// noteSendDataLocked records an outgoing data packet. One that ends an idle
+// spell moves the probe timer to the cadence of a peer with recent data at once.
+//
+// de.mu must be held.
+func (de *endpoint) noteSendDataLocked(now mono.Time) {
+	wasActive := de.dataActiveLocked(now)
+	de.lastSendData = now
+	if !wasActive {
+		de.rearmDirectPathProbeLocked(now)
 	}
 }
 
@@ -1071,7 +1613,7 @@ func (de *endpoint) discoPing(res *ipnstate.PingResult, size int, cb func(*ipnst
 	}
 
 	switch {
-	case udpAddr.ap.IsValid() && now.Before(de.trustBestAddrUntil):
+	case udpAddr.ap.IsValid() && de.bestAddrTrustedLocked(now):
 		// We have a "trusted" direct OR peer relay address, ping it.
 		de.startDiscoPingLocked(udpAddr, now, pingCLI, size, resCB)
 		if !udpAddr.vni.IsSet() {
@@ -1089,7 +1631,7 @@ func (de *endpoint) discoPing(res *ipnstate.PingResult, size int, cb func(*ipnst
 		fallthrough
 	default:
 		// Ping all candidate direct paths and start peer relay path discovery,
-		// if appropriate. This work overlaps with what [de.heartbeat] will
+		// if appropriate. This work overlaps with what [de.runHeartbeat] will
 		// periodically fire when it calls [de.sendDiscoPingsLocked] and
 		// [de.discoveryUDPRelayPathsLocked], but a user-initiated [pingCLI] is
 		// a "do it now" operation that should not be subject to
@@ -1117,6 +1659,7 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 	}
 
 	now := mono.Now()
+	de.noteSendDataLocked(now)
 	udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)
 
 	if !hasUDPTransport {
@@ -1125,8 +1668,9 @@ func (de *endpoint) send(flow int, buffs [][]byte, offset int, forceMirror bool)
 		if startWGPing {
 			de.sendWireGuardOnlyPingsLocked(now)
 		}
-	} else if !udpAddr.isDirect() || now.After(de.trustBestAddrUntil) {
+	} else if !udpAddr.isDirect() || de.bestAddrUntrustedLocked(now) {
 		de.sendDiscoPingsLocked(now, true)
+		de.publishDirectPathLocked(causeMutation, false) // only this arm can delete the best address
 		if buildfeatures.HasNATTraversal && de.wantUDPRelayPathDiscoveryLocked(now) {
 			de.discoverUDPRelayPathsLocked(now)
 		}
@@ -1253,14 +1797,68 @@ func (de *endpoint) discoPingTimeout(txid stun.TxID) {
 	if !ok {
 		return
 	}
-	bestUntrusted := mono.Now().After(de.trustBestAddrUntil)
-	if sp.to == de.bestAddr.epAddr && bestUntrusted {
-		de.clearBestAddrLocked()
+	now := mono.Now()
+	bestUntrusted := de.bestAddrUntrustedLocked(now)
+	// Ending an elapsed silence window is onSilenceExpiry's job, and it may
+	// still be waiting for de.mu. Clearing the best address first would end the
+	// window without the revalidation and the fresh STUN endpoints it asks for.
+	expiryPending := !de.liveUntil.IsZero() && !now.Before(de.liveUntil)
+	if sp.to == de.bestAddr.epAddr && bestUntrusted && !expiryPending {
+		// A ping sent before the best address was last confirmed says nothing
+		// about the path that confirmation proved: under DirectPathRecovery its
+		// timeout leaves the best address for the recovery that is running.
+		if !de.c.directPathRecovery || !sp.at.Before(de.bestAddrAt) {
+			de.clearBestAddrLocked()
+			de.publishDirectPathLocked(causeMutation, false)
+		}
 	}
 	if debugDisco() || !de.bestAddr.ap.IsValid() || bestUntrusted {
 		de.c.dlogf("[v1] magicsock: disco: timeout waiting for pong %x from %v (%v, %v)", txid[:6], sp.to, de.publicKey.ShortString(), de.discoShort())
 	}
+	if de.keepForLateReplyLocked(txid, sp, now) {
+		return
+	}
 	de.removeSentDiscoPingLocked(txid, sp, discoPingTimedOut)
+}
+
+// keepForLateReplyLocked keeps ping after its timeout as a refresh-only entry
+// until directPathLateReplyHorizon after it was sent, and reports whether it did.
+//
+// A live direct path whose queue delays its replies past the ping timeout is
+// still working: its late reply renews the silence window, but resCB's timeout
+// has passed, so no callback runs. Only a ping that proves nothing else about
+// the path is kept: a heartbeat or CLI ping to the current direct best address,
+// sent after the current recovery episode began and after bestAddr took its
+// current address.
+//
+// de.mu must be held.
+func (de *endpoint) keepForLateReplyLocked(txid stun.TxID, ping sentPing, now mono.Time) bool {
+	if !de.c.directPathRecovery || ping.refreshOnly ||
+		(ping.purpose != pingCLI && ping.purpose != pingHeartbeat) ||
+		!de.directTrustedLocked(now) || ping.to != de.bestAddr.epAddr ||
+		ping.at.Before(de.effectiveFreshAfterLocked(now)) ||
+		de.bestAddrSince.IsZero() || ping.at.Before(de.bestAddrSince) {
+		return false
+	}
+	rem := ping.at.Add(directPathLateReplyHorizon).Sub(now)
+	if rem <= 0 {
+		return false
+	}
+	ping.resCB = nil
+	ping.refreshOnly = true
+	ping.timer = time.AfterFunc(rem, func() { de.expireRefreshPing(txid) })
+	de.sentPing[txid] = ping
+	return true
+}
+
+// expireRefreshPing drops a refresh-only ping that no reply answered. It never
+// touches the path: the silence window decides that.
+func (de *endpoint) expireRefreshPing(txid stun.TxID) {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	if sp, ok := de.sentPing[txid]; ok && sp.refreshOnly {
+		de.removeSentDiscoPingLocked(txid, sp, discoPingTimedOut)
+	}
 }
 
 // forgetDiscoPing is called when a ping fails to send.
@@ -1432,8 +2030,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 	de.lastFullPing = now
 	var sentAny bool
 	for ep, st := range de.endpointState {
-		if st.shouldDeleteLocked() {
-			de.deleteEndpointLocked("sendPingsLocked", ep)
+		if st.shouldDeleteLocked() && de.deleteEndpointLocked("sendPingsLocked", ep) {
 			continue
 		}
 		if runtime.GOOS == "js" {
@@ -1459,6 +2056,7 @@ func (de *endpoint) sendDiscoPingsLocked(now mono.Time, sendCallMeMaybe bool) {
 		// message to our peer via DERP informing them that we've
 		// sent so our firewall ports are probably open and now
 		// would be a good time for them to connect.
+		de.lastCallMeMaybe = now
 		go de.c.enqueueCallMeMaybe(derpAddr, de)
 	}
 }
@@ -1704,6 +2302,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 		if de.disco.CompareAndSwap(current, epDisco) {
 			de.mu.Lock()
 			de.changedActiveDiscoLocked()
+			de.publishDirectPathLocked(causeMutation, false)
 			de.mu.Unlock()
 			de.logKeyChange(current, epDisco, "keySeen")
 			return epDisco, true
@@ -1719,6 +2318,7 @@ func (de *endpoint) checkAndUpdateDiscoKey(key key.DiscoPublic) (*endpointDisco,
 //
 // de.mu must be held.
 func (de *endpoint) changedActiveDiscoLocked() {
+	de.stopLivenessLocked()
 	de.trustBestAddrUntil = 0
 	de.invalidateDiscoPathLocked()
 }
@@ -1732,6 +2332,7 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	defer de.publishDirectPathLocked(causeMutation, false)
 
 	de.heartbeatDisabled = heartbeatDisabled
 	if buildfeatures.HasNATTraversal {
@@ -1745,7 +2346,8 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 
 	discoKey := de.disco.Load().keyFromControl()
 
-	if discoKey != n.DiscoKey() {
+	discoChanged := discoKey != n.DiscoKey()
+	if discoChanged {
 		de.c.logf("[v1] magicsock: disco: node %s changed control learned key from %s to %s",
 			de.publicKey.ShortString(), discoKey, n.DiscoKey())
 		key := n.DiscoKey()
@@ -1779,16 +2381,27 @@ func (de *endpoint) updateFromNode(n tailcfg.NodeView, heartbeatDisabled bool, p
 		de.derpAddr = newDerp
 	}
 
+	newEndpoints := false
 	if hasUDPTransport {
-		de.setEndpointsLocked(n.Endpoints())
+		newEndpoints = de.setEndpointsLocked(n.Endpoints())
 	}
 
 	de.relayCapable = capVerIsRelayCapable(n.Cap())
+
+	// A disco key change never stops the probe timer. Nothing here does
+	// anything without DirectPathRecovery.
+	if discoChanged || newEndpoints {
+		de.wakeDirectPathProbeLocked(mono.Now())
+	}
+	de.syncDirectPathProbeLocked()
 }
 
+// setEndpointsLocked replaces the peer's network map endpoints and reports
+// whether any of them is new.
 func (de *endpoint) setEndpointsLocked(eps interface {
 	All() iter.Seq2[int, netip.AddrPort]
-}) {
+},
+) bool {
 	for _, st := range de.endpointState {
 		st.index = indexSentinelDeleted // assume deleted until updated in next loop
 	}
@@ -1816,6 +2429,13 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 			What: "updateFromNode-new-Endpoints",
 			To:   newIpps,
 		})
+		if de.canDirectPathProbeLocked() {
+			targets := newIpps
+			if !slices.Contains(targets, de.bestAddr.ap) {
+				targets = append(targets, de.bestAddr.ap)
+			}
+			de.pingCandidatesLocked(mono.Now(), slices.Values(targets))
+		}
 	}
 
 	// Now delete anything unless it's still in the network map or
@@ -1825,6 +2445,7 @@ func (de *endpoint) setEndpointsLocked(eps interface {
 			de.deleteEndpointLocked("updateFromNode", ep)
 		}
 	}
+	return len(newIpps) > 0
 }
 
 // addCandidateEndpoint adds ep as an endpoint to which we should send
@@ -1842,6 +2463,11 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		duplicatePing = forRxPingTxID == st.lastGotPingTxID
 		if !duplicatePing {
 			st.lastGotPingTxID = forRxPingTxID
+			// A ping from a peer with no trusted direct path shows that it is
+			// reachable again.
+			if now := mono.Now(); !de.directTrustedLocked(now) {
+				de.wakeDirectPathProbeLocked(now)
+			}
 		}
 		if st.lastGotPing.IsZero() {
 			// Already-known endpoint from the network map.
@@ -1857,6 +2483,11 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		lastGotPing:     time.Now(),
 		lastGotPingTxID: forRxPingTxID,
 	}
+	if de.canDirectPathProbeLocked() {
+		now := mono.Now()
+		de.pingCandidatesLocked(now, slices.Values([]netip.AddrPort{ep, de.bestAddr.ap}))
+		de.wakeDirectPathProbeLocked(now)
+	}
 
 	// If for some reason this gets very large, do some cleanup.
 	if size := len(de.endpointState); size > 100 {
@@ -1868,6 +2499,7 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 		size2 := len(de.endpointState)
 		de.c.dlogf("[v1] magicsock: disco: addCandidateEndpoint pruned %v (%s) candidate set from %v to %v entries", de.discoShort(), de.publicKey.ShortString(), size, size2)
 	}
+	de.publishDirectPathLocked(causeMutation, false)
 	return false
 }
 
@@ -1876,8 +2508,12 @@ func (de *endpoint) addCandidateEndpoint(ep netip.AddrPort, forRxPingTxID stun.T
 //
 // de.mu must be held.
 func (de *endpoint) clearBestAddrLocked() {
+	// Before setBestAddrLocked: stopLivenessLocked folds an elapsed silence
+	// window into freshAfter only while bestAddr still names its address.
+	de.stopLivenessLocked()
 	de.setBestAddrLocked(addrQuality{})
 	de.bestAddrAt = 0
+	de.bestAddrSince = 0
 	de.trustBestAddrUntil = 0
 }
 
@@ -1895,6 +2531,7 @@ func (de *endpoint) noteBadEndpoint(udpAddr epAddr) {
 			st.clear()
 		}
 	}
+	de.publishDirectPathLocked(causeMutation, false)
 }
 
 // noteConnectivityChange is called when connectivity changes enough
@@ -1904,11 +2541,27 @@ func (de *endpoint) noteConnectivityChange() {
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
-	de.clearBestAddrLocked()
+	if !de.c.directPathRecovery {
+		de.clearBestAddrLocked()
+	}
 
 	for k := range de.endpointState {
 		de.endpointState[k].clear()
 	}
+	if de.c.directPathRecovery {
+		// A rebind opens a new freshness boundary: a pong to a ping from before
+		// the rebind came over the old sockets and must not renew the path,
+		// however late the old socket's reader delivers it. The window ends
+		// before the one clock reading that also starts the episode, so an
+		// elapsing window cannot move freshAfter past the probes' send time.
+		de.stopLivenessLocked()
+		now := mono.Now()
+		de.freshAfter = now
+		de.c.logf("magicsock: disco: node %v revalidate (rebind)", de.publicKey.ShortString())
+		de.revalidateLocked(now, maps.Keys(de.endpointState))
+		de.wakeDirectPathProbeLocked(now)
+	}
+	de.publishDirectPathLocked(causeMutation, false)
 }
 
 // pingSizeToPktLen calculates the minimum path MTU that would permit
@@ -1964,8 +2617,21 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		// This is not a pong for a ping we sent.
 		return false
 	}
-	knownTxID = true // for naked returns below
+
+	// Under DirectPathRecovery a reply past pingTimeoutDuration is late, and one
+	// to a ping that discoPingTimeout kept for it (refreshOnly) is late too. A
+	// late reply is evidence only of a path that is still working: it must not
+	// run a callback, switch the best address, or count as a reply to a ping that
+	// is long gone, and from directPathLateReplyHorizon on it is not a reply at
+	// all: the ping is dropped as timed out, with none of a pong's effects.
+	now := mono.Now()
+	late := sp.refreshOnly || (de.c.directPathRecovery && now.Sub(sp.at) >= pingTimeoutDuration)
+	if late && now.Sub(sp.at) >= directPathLateReplyHorizon {
+		de.removeSentDiscoPingLocked(m.TxID, sp, discoPingTimedOut)
+		return false
+	}
 	de.removeSentDiscoPingLocked(m.TxID, sp, discoPongReceived)
+	knownTxID = true // for naked returns below
 
 	pktLen := int(pingSizeToPktLen(sp.size, src))
 	if sp.size != 0 {
@@ -1976,9 +2642,15 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		}
 	}
 
-	now := mono.Now()
 	de.c.reportExitNodePong(de.publicKey, now)
 	latency := now.Sub(sp.at)
+
+	if late {
+		if de.refreshFromLatePongLocked(sp, m, di, src, now) {
+			de.publishDirectPathLocked(causeDirectPong, false)
+		}
+		return knownTxID
+	}
 
 	if hasUDPTransport && !isDerp && !src.vni.IsSet() {
 		// Note: we check vni.isSet() as relay [epAddr]'s are not stored in
@@ -2014,16 +2686,24 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 		}
 		go sp.resCB.cb(sp.resCB.res)
 	}
+	if de.c.directPathRecovery && sp.at.Before(de.effectiveFreshAfterLocked(now)) {
+		return knownTxID
+	}
 
 	// Promote this pong response to our current best address if it's lower latency.
 	// TODO(bradfitz): decide how latency vs. preference order affects decision
 	if hasUDPTransport && !isDerp {
+		wasTrusted := de.bestAddrTrustedLocked(now)
 		thisPong := addrQuality{
 			epAddr:  sp.to,
 			latency: latency,
 			wireMTU: pingSizeToPktLen(sp.size, sp.to),
 		}
 		bestUntrusted := now.After(de.trustBestAddrUntil)
+		if de.c.directPathRecovery {
+			bestUntrusted = !wasTrusted
+		}
+		prevBest := de.bestAddr.epAddr
 		if betterAddr(thisPong, de.bestAddr) || bestUntrusted {
 			de.c.logf("magicsock: disco: node %v %v now using %v mtu=%v tx=%x", de.publicKey.ShortString(), de.discoShort(), sp.to, thisPong.wireMTU, m.TxID[:6])
 			de.debugUpdates.Add(EndpointChange{
@@ -2044,9 +2724,82 @@ func (de *endpoint) handlePongConnLocked(m *disco.Pong, di *discoInfo, src epAdd
 			de.bestAddr.latency = latency
 			de.bestAddrAt = now
 			de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+			// The path turned trusted, or the best address switched to a
+			// different direct address while trusted (a better path): either
+			// way the published address is one the caller has not recorded
+			// (Changed). A latency-only refresh of the same address is
+			// published too, unchanged. A pong that leaves the best address not
+			// direct publishes a clear, and only if the last value published was
+			// not one.
+			cause := causeMutation
+			changed := false
+			if thisPong.isDirect() {
+				cause = causeDirectPong
+				de.pathDisco = di.discoKey
+				if de.c.directPathRecovery {
+					// An elapsed window that onSilenceExpiry has not yet ended is
+					// folded into freshAfter before the new window replaces it, so
+					// a reply to a ping sent before it ended cannot renew the path
+					// later.
+					de.consumeElapsedSilenceLocked(now)
+					de.liveUntil = now.Add(directPathSilenceWindow)
+					de.armSilenceTimerLocked(de.bestAddr.epAddr, now, de.liveUntil)
+					// A path that was not trusted, or one that ends an idle
+					// backoff, is probed at the trusted cadence from now on.
+					if !wasTrusted || de.idleBackoff > 0 {
+						de.rearmDirectPathProbeLocked(now)
+					}
+				}
+				switched := de.bestAddr.epAddr != prevBest
+				changed = switched || (!wasTrusted && de.bestAddrTrustedLocked(now))
+			}
+			de.publishDirectPathLocked(cause, changed)
 		}
 	}
 	return
+}
+
+// refreshFromLatePongLocked handles a reply that arrived after
+// pingTimeoutDuration, or to a ping kept by keepForLateReplyLocked, and before
+// directPathLateReplyHorizon. It only renews the silence window of the direct best
+// address the ping went to. Every other effect of a pong (a new best address, a
+// candidate's history, the peer map, a callback) needs a reply the ping's own
+// timeout has not already given up on, so none happens here.
+//
+// A late reply renews the path only if all of these hold, so it cannot revive a
+// path, a key or a recovery episode that has moved on since the ping was sent:
+// it came from the address it was sent to over a direct path; the ping was a
+// heartbeat or CLI ping; that address is the trusted direct best address under
+// the disco key that trusted it; the ping was sent after the current recovery
+// episode began; and it was sent after bestAddr took this address, so an A to B
+// to A switch cannot be renewed by a ping from A's earlier tenure.
+//
+// It reports whether it renewed the path; the caller then publishes it.
+//
+// de.mu must be held.
+func (de *endpoint) refreshFromLatePongLocked(
+	ping sentPing, pong *disco.Pong, di *discoInfo, src epAddr, now mono.Time,
+) (refreshed bool) {
+	if !hasUDPTransport || !src.isDirect() || src != ping.to ||
+		(ping.purpose != pingCLI && ping.purpose != pingHeartbeat) ||
+		!de.directTrustedLocked(now) || de.bestAddr.epAddr != ping.to ||
+		de.pathDisco != di.discoKey ||
+		ping.at.Before(de.effectiveFreshAfterLocked(now)) ||
+		de.bestAddrSince.IsZero() || ping.at.Before(de.bestAddrSince) {
+		return false
+	}
+	st, ok := de.endpointState[ping.to.ap]
+	if !ok {
+		return false
+	}
+	latency := now.Sub(ping.at)
+	st.addPongReplyLocked(pongReply{latency: latency, pongAt: now, from: src.ap, pongSrc: pong.Src})
+	de.bestAddr.latency = latency
+	de.bestAddrAt = now
+	de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+	de.liveUntil = now.Add(directPathSilenceWindow)
+	de.armSilenceTimerLocked(de.bestAddr.epAddr, now, de.liveUntil)
+	return true
 }
 
 // epAddr is a [netip.AddrPort] with an optional Geneve header (RFC8926)
@@ -2182,6 +2935,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	}
 	de.mu.Lock()
 	defer de.mu.Unlock()
+	defer de.publishDirectPathLocked(causeMutation, false)
 
 	now := time.Now()
 	for ep := range de.isCallMeMaybeEP {
@@ -2227,6 +2981,9 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	for ep, want := range de.isCallMeMaybeEP {
 		if !want {
 			delete(de.isCallMeMaybeEP, ep)
+			if st := de.endpointState[ep]; st != nil {
+				st.callMeMaybeTime = time.Time{}
+			}
 			de.deleteEndpointLocked("handleCallMeMaybe", ep)
 		}
 	}
@@ -2243,10 +3000,11 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	// disco "tailscale ping" initiated by de. We may be configured with peer
 	// relay servers that differ from de.
 	//
-	// The only other peer relay path discovery hook is in [endpoint.heartbeat],
-	// which is kicked off around outbound WireGuard packet flow, or if you are
-	// the "tailscale ping" initiator. Disco "tailscale ping" does not propagate
-	// into wireguard-go.
+	// The only other peer relay path discovery hook is in [endpoint.runHeartbeat],
+	// which runs around outbound WireGuard packet flow (under
+	// DirectPathRecovery, while the peer has no trusted direct path, with or
+	// without data), or if you are the "tailscale ping" initiator. Disco
+	// "tailscale ping" does not propagate into wireguard-go.
 	//
 	// We choose not to hook this around disco ping reception since peer relay
 	// path discovery can also trigger disco ping transmission, which *could*
@@ -2255,6 +3013,7 @@ func (de *endpoint) handleCallMeMaybe(m *disco.CallMeMaybe) {
 	if de.wantUDPRelayPathDiscoveryLocked(monoNow) {
 		de.discoverUDPRelayPathsLocked(monoNow)
 	}
+	de.wakeDirectPathProbeLocked(monoNow)
 }
 
 func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
@@ -2271,7 +3030,8 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 	ps.LastWrite = de.lastSendExt.WallTime()
 	ps.Active = now.Sub(de.lastSendExt) < sessionActiveTimeout
 
-	if udpAddr, derpAddr, _ := de.addrForSendLocked(now, false); udpAddr.ap.IsValid() && !derpAddr.IsValid() {
+	udpAddr, derpAddr, _ := de.addrForSendLocked(now, false)
+	if udpAddr.ap.IsValid() && !derpAddr.IsValid() {
 		if udpAddr.vni.IsSet() {
 			ps.PeerRelay = udpAddr.String()
 		} else {
@@ -2302,10 +3062,8 @@ func (de *endpoint) stopAndReset() {
 		What: "stopAndReset-resetLocked",
 	})
 	de.resetLocked()
-	if de.heartBeatTimer != nil {
-		de.heartBeatTimer.Stop()
-		de.heartBeatTimer = nil
-	}
+	de.publishDirectPathLocked(causeMutation, false) // the removal's clear; the endpoint publishes nothing after it
+	de.stopHeartbeatLocked()
 }
 
 // resetLocked clears all the endpoint's p2p state, reverting it to a
@@ -2322,6 +3080,7 @@ func (de *endpoint) resetLocked() {
 func (de *endpoint) invalidateDiscoPathLocked() {
 	de.lastSendExt = 0
 	de.lastFullPing = 0
+	de.lastCallMeMaybe = 0
 	de.lastUDPRelayPathDiscovery = 0
 	for _, es := range de.endpointState {
 		es.lastPing = 0
