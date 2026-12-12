@@ -6,19 +6,1707 @@ package magicsock
 import (
 	"fmt"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"tailscale.com/disco"
 	"tailscale.com/envknob"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/packet"
 	"tailscale.com/net/stun"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
+	"tailscale.com/types/nettype"
+	"tailscale.com/types/views"
 	"tailscale.com/util/ringlog"
 )
+
+// recoveryTestWall is a wall time outside any synctest bubble, after mono's
+// epoch.
+var recoveryTestWall = time.Now()
+
+// recoveryTestClock runs first in a synctest bubble. mono.Now derives its epoch
+// from package initialization outside the bubble, and a bubble's fake clock
+// starts before it. Move the fake clock forward so mono's zero sentinel stays
+// past.
+func recoveryTestClock() {
+	time.Sleep(time.Until(recoveryTestWall))
+}
+
+func recoveryTestTimeouts(t *testing.T) {
+	t.Helper()
+	oldTimeout, oldInterval := pingTimeoutDuration, discoPingInterval
+	pingTimeoutDuration, discoPingInterval = 5*time.Second, 5*time.Second
+	t.Cleanup(func() { pingTimeoutDuration, discoPingInterval = oldTimeout, oldInterval })
+}
+
+// validatedPath is one call of Options.DirectPathFunc that brought fresh trust
+// or switched the address (DirectPath.Changed).
+type validatedPath struct {
+	peer  key.NodePublic
+	addr  netip.AddrPort
+	disco key.DiscoPublic
+}
+
+// recoveryTestDisco is the disco key recoveryTestPong's pongs arrive under.
+var recoveryTestDisco = key.NewDisco().Public()
+
+func recoveryTestEndpoint(t *testing.T, enabled bool) (*Conn, *endpoint, chan validatedPath) {
+	t.Helper()
+	validated := make(chan validatedPath, 16)
+	c, de := recoveryTestEndpointFunc(t, enabled, func(peer key.NodePublic, p DirectPath) {
+		if p.Changed {
+			validated <- validatedPath{peer, p.Addr, p.Disco}
+		}
+	})
+	return c, de, validated
+}
+
+func recoveryTestEndpointFunc(t *testing.T, enabled bool, publish func(key.NodePublic, DirectPath)) (*Conn, *endpoint) {
+	t.Helper()
+	return recoveryTestEndpointListener(t, enabled, publish, idlePacketListener{})
+}
+
+// recoveryTestEndpointListener is recoveryTestEndpointFunc with the Conn's
+// sockets bound through listener.
+func recoveryTestEndpointListener(
+	t *testing.T, enabled bool, publish func(key.NodePublic, DirectPath), listener nettype.PacketListener,
+) (*Conn, *endpoint) {
+	t.Helper()
+	c := newListenerTestConn(t, Options{
+		DirectPathRecovery: enabled,
+		DirectPathFunc:     publish,
+	}, listener)
+	c.mu.Lock()
+	node := (&tailcfg.Node{
+		ID:        1,
+		Key:       key.NewNode().Public(),
+		DiscoKey:  key.NewDisco().Public(),
+		Endpoints: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:1234")},
+	}).View()
+	c.upsertPeerLocked(node, debugFlags{}, 1)
+	de, ok := c.peerMap.endpointForNodeKey(node.Key())
+	c.endpointsUpdateActive = true // Observe ReSTUN's coalescing state without starting netcheck.
+	c.mu.Unlock()
+	if !ok {
+		t.Fatal("missing peer")
+	}
+	t.Cleanup(func() {
+		c.mu.Lock()
+		c.endpointsUpdateActive = false
+		c.mu.Unlock()
+	})
+	synctest.Wait()
+	de.mu.Lock()
+	for tx, sp := range de.sentPing {
+		sp.timer.Stop()
+		delete(de.sentPing, tx)
+	}
+	now := mono.Now()
+	de.bestAddr = addrQuality{ap: node.Endpoints().At(0), latency: 50 * time.Millisecond}
+	de.bestAddrAt = now.Add(-time.Second)
+	de.bestAddrSince = now.Add(-2 * time.Second)
+	de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+	de.pathDisco = recoveryTestDisco
+	if enabled {
+		// The path's last accepted pong is now: its silence window ends in 2.5 s.
+		de.liveUntil = now.Add(directPathSilenceWindow)
+		de.armSilenceTimerLocked(de.bestAddr.epAddr, now, de.liveUntil)
+	}
+	de.freshAfter = 0
+	de.derpAddr = netip.AddrPort{}
+	for _, st := range de.endpointState {
+		st.lastPing = now
+	}
+	de.mu.Unlock()
+	return c, de
+}
+
+// recoveryTestDeliverPong delivers a pong from addr as the disco receive path
+// does, holding the Conn lock, and reports whether it matched a sent ping.
+func recoveryTestDeliverPong(de *endpoint, addr netip.AddrPort, at mono.Time) bool {
+	tx := stun.NewTxID()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	de.mu.Lock()
+	de.sentPing[tx] = sentPing{to: epAddr{ap: addr}, at: at, timer: timer, purpose: pingHeartbeat}
+	de.mu.Unlock()
+	de.c.mu.Lock()
+	defer de.c.mu.Unlock()
+	pong := &disco.Pong{TxID: tx, Src: addr}
+	return de.handlePongConnLocked(pong, &discoInfo{discoKey: recoveryTestDisco}, epAddr{ap: addr})
+}
+
+func recoveryTestPong(t *testing.T, de *endpoint, addr netip.AddrPort, at mono.Time) {
+	t.Helper()
+	if !recoveryTestDeliverPong(de, addr, at) {
+		t.Fatal("pong did not match its sent ping")
+	}
+	synctest.Wait()
+}
+
+func recoveryTestReSTUN(c *Conn) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wantEndpointsUpdate
+}
+
+// recoveryTestDataBatch is one data packet behind the Geneve header space.
+func recoveryTestDataBatch() [][]byte {
+	return [][]byte{make([]byte, packet.GeneveFixedHeaderLength+4)}
+}
+
+// recoveryTestCheckRevalidated checks that a rebind revalidated the path: the
+// best address stays, its trust and silence window end now, an episode starts
+// now, and the old best and the new address each got one discovery ping.
+func recoveryTestCheckRevalidated(
+	t *testing.T, de *endpoint, oldBest addrQuality, newAddr netip.AddrPort, now mono.Time,
+) {
+	t.Helper()
+	if de.bestAddr != oldBest || de.trustBestAddrUntil != now || de.freshAfter != now || de.liveUntil != 0 {
+		t.Errorf("revalidate: best=%v trust=%v freshAfter=%v liveUntil=%v; want %v, %v, %v, 0",
+			de.bestAddr, de.trustBestAddrUntil, de.freshAfter, de.liveUntil, oldBest, now, now)
+	}
+	recoveryTestCheckPinged(t, de, oldBest.ap, newAddr, now)
+}
+
+// recoveryTestCheckUndisturbed checks that a new endpoint left the path as it
+// was (best address, trust, silence window and episode) and that the old best and
+// the new address each got one discovery ping.
+func recoveryTestCheckUndisturbed(
+	t *testing.T, de *endpoint, oldBest addrQuality, oldTrust, oldLive mono.Time, newAddr netip.AddrPort, now mono.Time,
+) {
+	t.Helper()
+	if de.bestAddr != oldBest || de.trustBestAddrUntil != oldTrust || de.liveUntil != oldLive || de.freshAfter != 0 {
+		t.Errorf("new endpoint: best=%v trust=%v liveUntil=%v freshAfter=%v; want %v, %v, %v, 0",
+			de.bestAddr, de.trustBestAddrUntil, de.liveUntil, de.freshAfter, oldBest, oldTrust, oldLive)
+	}
+	recoveryTestCheckPinged(t, de, oldBest.ap, newAddr, now)
+}
+
+// recoveryTestCheckPinged checks that each of the addresses got one discovery
+// ping at now.
+func recoveryTestCheckPinged(t *testing.T, de *endpoint, oldBest, newAddr netip.AddrPort, now mono.Time) {
+	t.Helper()
+	for _, addr := range []netip.AddrPort{oldBest, newAddr} {
+		count := 0
+		for _, sp := range de.sentPing {
+			if sp.to.ap == addr && sp.at == now && sp.purpose == pingDiscovery {
+				count++
+			}
+		}
+		if de.endpointState[addr].lastPing != now || count != 1 {
+			t.Errorf("target %v: lastPing=%v pings=%d, want %v and 1",
+				addr, de.endpointState[addr].lastPing, count, now)
+		}
+	}
+}
+
+// recoveryTestTrustedPong delivers a pong from addr while the path is trusted:
+// from the best address (a renewal) or from another address (a switch to a
+// better path). A renewal says nothing new. A switch moves the status address,
+// so the callback must run, with that address and the pong's key.
+func recoveryTestTrustedPong(t *testing.T, de *endpoint, validated chan validatedPath, addr netip.AddrPort) {
+	t.Helper()
+	now := mono.Now()
+	better := addr != de.bestAddr.ap
+	wantCallbacks := 0
+	if better {
+		wantCallbacks = 1
+		de.endpointState[addr] = &endpointState{}
+	}
+	recoveryTestPong(t, de, addr, now.Add(-time.Millisecond))
+	if len(validated) != wantCallbacks || de.bestAddr.ap != addr || de.bestAddrAt != now {
+		t.Errorf("trusted pong: callbacks=%d, want %d; best=%v bestAddrAt=%v",
+			len(validated), wantCallbacks, de.bestAddr, de.bestAddrAt)
+	}
+	if !better {
+		return
+	}
+	// The hook is synchronous, so a callback is already queued; never block on
+	// one that did not come.
+	select {
+	case got := <-validated:
+		if want := (validatedPath{de.publicKey, addr, recoveryTestDisco}); got != want {
+			t.Errorf("validated=%+v, want %+v", got, want)
+		}
+	default:
+		t.Error("validated callback missing for the switch to a better path")
+	}
+}
+
+// recoveryTestOmittedBestRetry checks that, with the option on, an episode retry
+// keeps and pings a best address that only a CallMeMaybe named and then omitted,
+// that upstream's ping timeout then clears it, and that the next prune drops it.
+// A rebind opens the episode.
+func recoveryTestOmittedBestRetry(t *testing.T, de *endpoint, best addrQuality, now mono.Time) {
+	t.Helper()
+	de.noteConnectivityChange()
+	de.mu.Lock()
+	de.lastSendData, de.lastSendExt = now, now
+	de.mu.Unlock()
+	de.heartbeat()
+	time.Sleep(directPathHeartbeatInterval)
+	synctest.Wait()
+	de.mu.Lock()
+	st := de.endpointState[best.ap]
+	retained := st != nil && st.lastPing == mono.Now() && de.bestAddr == best
+	de.mu.Unlock()
+	if !retained {
+		t.Fatal("episode retry did not retain and ping the omitted best")
+	}
+	time.Sleep(pingTimeoutDuration - directPathHeartbeatInterval)
+	synctest.Wait()
+	de.mu.Lock()
+	cleared := !de.bestAddr.ap.IsValid()
+	de.mu.Unlock()
+	if !cleared {
+		t.Fatal("upstream ping timeout retained the untrusted best")
+	}
+	de.mu.Lock()
+	de.sendDiscoPingsLocked(mono.Now(), false)
+	pruned := de.endpointState[best.ap] == nil
+	de.mu.Unlock()
+	if !pruned {
+		t.Error("next prune kept the cleared best's entry")
+	}
+}
+
+func TestDirectPathRecoveryNewEndpoint(t *testing.T) {
+	recoveryTestTimeouts(t)
+	newAddr := netip.MustParseAddrPort("192.0.2.2:5678")
+	for _, source := range []string{"netmap", "callmemaybe", "ping", "rebind"} {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/enabled=%t", source, enabled), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					recoveryTestClock()
+					_, de, validated := recoveryTestEndpoint(t, enabled)
+					oldBest, oldTrust, oldLive := de.bestAddr, de.trustBestAddrUntil, de.liveUntil
+					now := mono.Now()
+					switch source {
+					case "netmap":
+						de.mu.Lock()
+						de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{oldBest.ap, newAddr}))
+						de.mu.Unlock()
+					case "callmemaybe":
+						de.handleCallMeMaybe(&disco.CallMeMaybe{MyNumber: []netip.AddrPort{oldBest.ap, newAddr}})
+					case "ping":
+						de.addCandidateEndpoint(newAddr, stun.NewTxID())
+					case "rebind":
+						de.mu.Lock()
+						pongs := []pongReply{{latency: time.Second}}
+						de.endpointState[newAddr] = &endpointState{lastPing: now, recentPongs: pongs}
+						de.mu.Unlock()
+						de.noteConnectivityChange()
+					default:
+						t.Fatalf("unknown source %q", source)
+					}
+					synctest.Wait()
+					switch {
+					case enabled && source == "rebind":
+						recoveryTestCheckRevalidated(t, de, oldBest, newAddr, now)
+						if len(de.endpointState[newAddr].recentPongs) != 0 {
+							t.Error("rebind retained derived candidate state")
+						}
+					case enabled:
+						// A new endpoint says nothing against the path in use.
+						recoveryTestCheckUndisturbed(t, de, oldBest, oldTrust, oldLive, newAddr, now)
+					case source == "rebind":
+						if de.bestAddr.ap.IsValid() {
+							t.Errorf("upstream rebind retained bestAddr %v", de.bestAddr)
+						}
+					default:
+						if de.trustBestAddrUntil != oldTrust || de.freshAfter != 0 {
+							t.Errorf("option off changed trust=%v or freshAfter=%v",
+								de.trustBestAddrUntil, de.freshAfter)
+						}
+					}
+					if source == "rebind" {
+						return
+					}
+					// An equal-latency pong from the new endpoint is no better than the
+					// path in use, which stays trusted: nothing switches.
+					time.Sleep(50 * time.Millisecond)
+					recoveryTestPong(t, de, newAddr, now)
+					if de.bestAddr.ap != oldBest.ap || len(validated) != 0 || de.liveUntil != oldLive {
+						t.Errorf("equal-latency pong: best=%v callbacks=%d liveUntil=%v, want %v, 0, %v",
+							de.bestAddr.ap, len(validated), de.liveUntil, oldBest.ap, oldLive)
+					}
+				})
+			})
+		}
+	}
+	t.Run("reordered-list", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, validated := recoveryTestEndpoint(t, true)
+			de.endpointState[newAddr] = &endpointState{index: 1}
+			best, trust := de.bestAddr, de.trustBestAddrUntil
+			de.mu.Lock()
+			de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{newAddr, best.ap}))
+			de.mu.Unlock()
+			synctest.Wait()
+			if de.bestAddr != best || de.trustBestAddrUntil != trust || de.freshAfter != 0 ||
+				len(de.sentPing) != 0 || len(validated) != 0 {
+				t.Error("reordering the same network-map endpoints changed path state")
+			}
+		})
+	})
+	// A rebind opens a recovery episode: every ping sent before it is stale.
+	rows := []string{
+		"trust-already-expired", "stale-better-path-after-validation", "stale-current-path",
+		"new-endpoint-inside-an-episode", "renewal-while-trusted", "better-path-while-trusted",
+	}
+	for _, row := range rows {
+		t.Run(row, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				_, de, validated := recoveryTestEndpoint(t, true)
+				now := mono.Now()
+				oldAddr := de.bestAddr.ap
+				staleAt := now.Add(-time.Millisecond)
+				if row == "renewal-while-trusted" || row == "better-path-while-trusted" {
+					addr := oldAddr
+					if row == "better-path-while-trusted" {
+						addr = newAddr
+					}
+					recoveryTestTrustedPong(t, de, validated, addr)
+					return
+				}
+				if row == "trust-already-expired" {
+					de.trustBestAddrUntil = now.Add(-time.Second)
+				}
+				logs := make(chan string, 16)
+				if row == "new-endpoint-inside-an-episode" {
+					de.c.logf = func(format string, args ...any) { logs <- fmt.Sprintf(format, args...) }
+				}
+				de.endpointState[newAddr] = &endpointState{index: 1}
+				de.noteConnectivityChange()
+				synctest.Wait()
+				if row == "new-endpoint-inside-an-episode" {
+					time.Sleep(time.Millisecond)
+					de.addCandidateEndpoint(newAddr, stun.NewTxID())
+					de.addCandidateEndpoint(netip.MustParseAddrPort("192.0.2.3:9"), stun.NewTxID())
+					synctest.Wait()
+					if de.freshAfter != now || de.trustBestAddrUntil != now || de.liveUntil != 0 {
+						t.Errorf("new endpoints inside an episode: freshAfter=%v trust=%v liveUntil=%v, want %v, %v, 0",
+							de.freshAfter, de.trustBestAddrUntil, de.liveUntil, now, now)
+					}
+					var episodes []string
+					for len(logs) > 0 {
+						if line := <-logs; strings.Contains(line, " revalidate (") {
+							episodes = append(episodes, line)
+						}
+					}
+					wantLog := fmt.Sprintf("magicsock: disco: node %v revalidate (rebind)", de.publicKey.ShortString())
+					if len(episodes) != 1 || episodes[0] != wantLog {
+						t.Errorf("episode logs=%q, want one %q", episodes, wantLog)
+					}
+					return
+				}
+				if row == "stale-better-path-after-validation" {
+					time.Sleep(50 * time.Millisecond)
+					recoveryTestPong(t, de, newAddr, now)
+					// A loopback candidate wins betterAddr even with a slightly older ping.
+					oldAddr = netip.MustParseAddrPort("127.0.0.1:9")
+					de.endpointState[oldAddr] = &endpointState{}
+					if !betterAddr(addrQuality{ap: oldAddr, latency: mono.Now().Sub(staleAt)}, de.bestAddr) {
+						t.Fatal("fixture's stale pong would not win betterAddr")
+					}
+				}
+				best, bestAt, trust, callbacks := de.bestAddr, de.bestAddrAt, de.trustBestAddrUntil, len(validated)
+				recoveryTestPong(t, de, oldAddr, staleAt)
+				if de.bestAddr != best || de.bestAddrAt != bestAt || de.trustBestAddrUntil != trust ||
+					len(validated) != callbacks {
+					t.Errorf("stale pong changed best=%v bestAt=%v trust=%v callbacks=%d",
+						de.bestAddr, de.bestAddrAt, de.trustBestAddrUntil, len(validated))
+				}
+				if len(de.endpointState[oldAddr].recentPongs) != 1 {
+					t.Error("stale pong was not recorded in endpoint history")
+				}
+				if de.freshAfter != now {
+					t.Errorf("episode boundary=%v, want %v", de.freshAfter, now)
+				}
+			})
+		})
+	}
+	for _, source := range []string{"netmap", "callmemaybe-only"} {
+		for _, enabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("callmemaybe-omits-%s-best/enabled=%t", source, enabled), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					recoveryTestClock()
+					_, de, _ := recoveryTestEndpoint(t, enabled)
+					best, trust := de.bestAddr, de.trustBestAddrUntil
+					de.handleCallMeMaybe(&disco.CallMeMaybe{MyNumber: []netip.AddrPort{best.ap}})
+					synctest.Wait()
+					if source == "callmemaybe-only" {
+						de.mu.Lock()
+						de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{}))
+						de.mu.Unlock()
+						if de.bestAddr != best || de.endpointState[best.ap] == nil {
+							t.Fatal("setup did not retain the CallMeMaybe-only best")
+						}
+					}
+					time.Sleep(time.Millisecond)
+					now := mono.Now()
+					de.handleCallMeMaybe(&disco.CallMeMaybe{})
+					synctest.Wait()
+					st, exists := de.endpointState[best.ap]
+					switch {
+					case enabled:
+						if de.bestAddr != best || de.trustBestAddrUntil != trust || !exists {
+							t.Fatalf("omission: best=%v trust=%v entry=%t, want %v, %v, true",
+								de.bestAddr, de.trustBestAddrUntil, exists, best, trust)
+						}
+						_, marked := de.isCallMeMaybeEP[best.ap]
+						if marked || !st.callMeMaybeTime.IsZero() || st.lastPing != now {
+							t.Errorf("kept entry: map mark=%t callMeMaybeTime=%v lastPing=%v, want false, zero, %v",
+								marked, st.callMeMaybeTime, st.lastPing, now)
+						}
+						if source == "callmemaybe-only" {
+							recoveryTestOmittedBestRetry(t, de, best, now)
+						}
+					default:
+						if exists || de.bestAddr.ap.IsValid() {
+							t.Errorf("option off: entry=%t best=%v, want deleted and cleared", exists, de.bestAddr)
+						}
+					}
+				})
+			})
+		}
+	}
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("netmap-removes-best/enabled=%t", enabled), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				_, de, _ := recoveryTestEndpoint(t, enabled)
+				best := de.bestAddr
+				de.mu.Lock()
+				de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{}))
+				_, exists := de.endpointState[best.ap]
+				got := de.bestAddr
+				de.mu.Unlock()
+				if enabled && (got != best || !exists) {
+					t.Errorf("option on: best=%v entry=%t, want %v retained", got, exists, best)
+				}
+				if !enabled && (exists || got.ap.IsValid()) {
+					t.Errorf("option off: best=%v entry=%t, want deleted and cleared", got, exists)
+				}
+			})
+		})
+	}
+}
+
+// recoveryTestCurAddr returns the CurAddr that the status reports for de, as
+// UpdateStatus fills it, with a DERP home as every real peer has. The home is
+// set only for the read, so the pings that the test provokes go to UDP only.
+func recoveryTestCurAddr(de *endpoint) string {
+	de.c.mu.Lock()
+	defer de.c.mu.Unlock()
+	de.mu.Lock()
+	de.derpAddr = netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)
+	de.lastSendExt = mono.Now()
+	de.mu.Unlock()
+	defer func() {
+		de.mu.Lock()
+		de.derpAddr = netip.AddrPort{}
+		de.mu.Unlock()
+	}()
+	var ps ipnstate.PeerStatus
+	de.populatePeerStatus(&ps)
+	return ps.CurAddr
+}
+
+func TestDirectPathRecoveryStatusKeepsTheTrustedPath(t *testing.T) {
+	recoveryTestTimeouts(t)
+	newAddr := netip.MustParseAddrPort("192.0.2.2:5678")
+	addNewEndpoint := func(de *endpoint, source string) {
+		switch source {
+		case "netmap":
+			de.mu.Lock()
+			de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{de.bestAddr.ap, newAddr}))
+			de.mu.Unlock()
+		case "callmemaybe":
+			de.handleCallMeMaybe(&disco.CallMeMaybe{MyNumber: []netip.AddrPort{de.bestAddr.ap, newAddr}})
+		case "ping":
+			de.addCandidateEndpoint(newAddr, stun.NewTxID())
+		default:
+			panic("unknown source " + source)
+		}
+		synctest.Wait()
+	}
+	bestRetained := func(de *endpoint, best string) bool {
+		de.mu.Lock()
+		defer de.mu.Unlock()
+		return de.bestAddr.ap.String() == best
+	}
+	// A new endpoint leaves the status where it was: the path in use shows until
+	// its silence window ends, and then it is gone though bestAddr stays for the
+	// recovery that follows.
+	for _, source := range []string{"netmap", "callmemaybe", "ping"} {
+		t.Run(source+"/shows-until-the-window-ends", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				_, de, _ := recoveryTestEndpoint(t, true)
+				best, deadline := de.bestAddr.ap.String(), de.liveUntil
+				addNewEndpoint(de, source)
+				if got := recoveryTestCurAddr(de); got != best {
+					t.Errorf("right after the new endpoint: CurAddr=%q, want %q", got, best)
+				}
+				time.Sleep(deadline.Sub(mono.Now()) - time.Nanosecond)
+				synctest.Wait()
+				if got := recoveryTestCurAddr(de); got != best {
+					t.Errorf("1ns before the window ends: CurAddr=%q, want %q", got, best)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				if got, retained := recoveryTestCurAddr(de), bestRetained(de, best); got != "" || !retained {
+					t.Errorf("when the window ends: CurAddr=%q, best retained=%t, want empty and true", got, retained)
+				}
+			})
+		})
+	}
+	t.Run("trust-bound-ends-first", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			best := de.bestAddr.ap.String()
+			trustEnd := mono.Now().Add(time.Second)
+			de.mu.Lock()
+			de.trustBestAddrUntil = trustEnd
+			de.mu.Unlock()
+			addNewEndpoint(de, "netmap")
+			time.Sleep(trustEnd.Sub(mono.Now()) - time.Nanosecond)
+			synctest.Wait()
+			if got := recoveryTestCurAddr(de); got != best {
+				t.Errorf("1ns before the trust bound: CurAddr=%q, want %q", got, best)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if got, retained := recoveryTestCurAddr(de), bestRetained(de, best); got != "" || !retained {
+				t.Errorf("at the trust bound: CurAddr=%q, best retained=%t, want empty and true", got, retained)
+			}
+		})
+	})
+	t.Run("already-untrusted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			de.mu.Lock()
+			de.trustBestAddrUntil = mono.Now().Add(-time.Second)
+			de.mu.Unlock()
+			addNewEndpoint(de, "netmap")
+			if got := recoveryTestCurAddr(de); got != "" {
+				t.Errorf("untrusted path: CurAddr=%q, want empty", got)
+			}
+		})
+	})
+	t.Run("disco-change-ends-it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			best := de.bestAddr.ap.String()
+			addNewEndpoint(de, "netmap")
+			if got := recoveryTestCurAddr(de); got != best {
+				t.Fatalf("before the disco change: CurAddr=%q, want %q", got, best)
+			}
+			de.mu.Lock()
+			de.changedActiveDiscoLocked()
+			de.mu.Unlock()
+			if got, retained := recoveryTestCurAddr(de), bestRetained(de, best); got != "" || !retained {
+				t.Errorf("after the disco change: CurAddr=%q, best retained=%t, want empty and true", got, retained)
+			}
+		})
+	})
+	t.Run("ping-timeout-clears-a-dead-path", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			addNewEndpoint(de, "netmap")
+			time.Sleep(pingTimeoutDuration)
+			synctest.Wait()
+			de.mu.Lock()
+			cleared := !de.bestAddr.ap.IsValid()
+			de.mu.Unlock()
+			if got := recoveryTestCurAddr(de); got != "" || !cleared {
+				t.Errorf("after the pings timed out: CurAddr=%q, best cleared=%t, want empty and true", got, cleared)
+			}
+		})
+	})
+	t.Run("rebind-ends-it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			best := de.bestAddr.ap.String()
+			addNewEndpoint(de, "netmap")
+			de.noteConnectivityChange()
+			synctest.Wait()
+			if got, retained := recoveryTestCurAddr(de), bestRetained(de, best); got != "" || !retained {
+				t.Errorf("after a rebind: CurAddr=%q, best retained=%t, want empty and true", got, retained)
+			}
+		})
+	})
+	t.Run("pong-from-the-new-endpoint-keeps-the-path", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			best := de.bestAddr.ap.String()
+			now := mono.Now()
+			addNewEndpoint(de, "netmap")
+			time.Sleep(50 * time.Millisecond)
+			recoveryTestPong(t, de, newAddr, now)
+			if got := recoveryTestCurAddr(de); got != best {
+				t.Errorf("after an equal-latency pong from the new endpoint: CurAddr=%q, want %q", got, best)
+			}
+		})
+	})
+}
+
+func TestDirectPathRecoveryAnnouncesEndpoints(t *testing.T) {
+	for _, row := range []string{"changed", "unchanged", "option-off", "no-recipients"} {
+		t.Run(row, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				c := newPacketListenerTestConn(t, Options{DirectPathRecovery: row != "option-off"})
+				writes := captureDERPDataWrites(c)
+				var logs []string
+				c.logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+				peers := make(map[key.NodePublic]key.DiscoPrivate)
+				want := make(map[key.NodePublic]bool)
+				for i, kind := range []string{"data-active", "idle", "new-episode", "old-episode", "no-derp"} {
+					dk := key.NewDisco()
+					node := (&tailcfg.Node{
+						ID:       tailcfg.NodeID(i + 1),
+						Key:      key.NewNode().Public(),
+						DiscoKey: dk.Public(),
+						HomeDERP: 1,
+					}).View()
+					c.mu.Lock()
+					c.upsertPeerLocked(node, debugFlags{}, 1)
+					de, _ := c.peerMap.endpointForNodeKey(node.Key())
+					c.mu.Unlock()
+					de.mu.Lock()
+					switch kind {
+					case "data-active", "no-derp":
+						de.lastSendData = mono.Now()
+					case "new-episode":
+						de.freshAfter = mono.Now().Add(-time.Second)
+					case "old-episode":
+						de.freshAfter = mono.Now().Add(-5 * time.Second)
+					default: // "idle" keeps the fixture's state
+					}
+					if kind == "no-derp" || row == "no-recipients" {
+						de.derpAddr = netip.AddrPort{}
+					}
+					de.mu.Unlock()
+					peers[node.Key()] = dk
+					if row == "changed" && (kind == "data-active" || kind == "new-episode") {
+						want[node.Key()] = true
+					}
+				}
+				endpoints := orderedTestEndpoints(3)
+				c.epFunc = func(got []tailcfg.Endpoint) {
+					if !slices.Equal(got, endpoints) {
+						t.Errorf("endpoint callback = %v, want %v", got, endpoints)
+					}
+				}
+				if row == "unchanged" {
+					c.setEndpoints(endpoints)
+				}
+				c.setEndpointsAndNotify(endpoints)
+				synctest.Wait()
+				got := make(map[key.NodePublic]int)
+				for len(writes) > 0 {
+					wr := <-writes
+					got[wr.pubKey]++
+					shared := peers[wr.pubKey].Shared(c.discoAtomic.Public())
+					plain, ok := shared.Open(wr.b[len(disco.Magic)+32:])
+					if !ok {
+						t.Fatal("cannot open announcement")
+					}
+					msg, err := disco.Parse(plain)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cmm, ok := msg.(*disco.CallMeMaybe)
+					if !ok {
+						t.Fatalf("announcement=%T, want CallMeMaybe", msg)
+					}
+					if !slices.Equal(cmm.MyNumber, epFromTyped(endpoints)) {
+						t.Errorf("announced endpoints=%v, want %v", cmm.MyNumber, epFromTyped(endpoints))
+					}
+				}
+				if len(got) != len(want) {
+					t.Errorf("announcement recipients=%v, want %v", got, want)
+				}
+				for peer := range want {
+					if got[peer] != 1 {
+						t.Errorf("announcements to %v = %d, want 1", peer, got[peer])
+					}
+				}
+				wantLog := ""
+				if row == "changed" || row == "no-recipients" {
+					wantLog = fmt.Sprintf("magicsock: announcing new endpoints to %d active peers", len(want))
+				}
+				var announcements []string
+				for _, line := range logs {
+					if strings.Contains(line, "announcing new endpoints") {
+						announcements = append(announcements, line)
+					}
+				}
+				announced := len(announcements) == 1 && announcements[0] == wantLog
+				if wantLog != "" && !announced || wantLog == "" && len(announcements) != 0 {
+					t.Errorf("announcement logs=%q, want %q", announcements, wantLog)
+				}
+			})
+		})
+	}
+}
+
+type recoveryLivenessState struct {
+	bestAddr                                                addrQuality
+	lastSendData, freshAfter, trustBestAddrUntil, liveUntil mono.Time
+	heartBeatTimer                                          *time.Timer
+	lastPing                                                map[netip.AddrPort]mono.Time
+}
+
+func recoveryTestLivenessState(de *endpoint) recoveryLivenessState {
+	de.mu.Lock()
+	defer de.mu.Unlock()
+	state := recoveryLivenessState{
+		bestAddr:           de.bestAddr,
+		lastSendData:       de.lastSendData,
+		freshAfter:         de.freshAfter,
+		trustBestAddrUntil: de.trustBestAddrUntil,
+		liveUntil:          de.liveUntil,
+		heartBeatTimer:     de.heartBeatTimer,
+		lastPing:           make(map[netip.AddrPort]mono.Time, len(de.endpointState)),
+	}
+	for addr, st := range de.endpointState {
+		state.lastPing[addr] = st.lastPing
+	}
+	return state
+}
+
+func TestDirectPathRecoveryLiveness(t *testing.T) {
+	recoveryTestTimeouts(t)
+	// The window is 2.5 s of silence whatever the path's round trip: a slow path
+	// is not withdrawn early, and a fast one is not kept longer.
+	for _, latency := range []time.Duration{50 * time.Millisecond, 2 * time.Second, 4 * time.Second} {
+		t.Run(fmt.Sprintf("data-active-latency=%v", latency), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				c, de, _ := recoveryTestEndpoint(t, true)
+				de.bestAddr.latency = latency
+				other := netip.MustParseAddrPort("192.0.2.2:5678")
+				de.endpointState[other] = &endpointState{index: 1, lastPing: mono.Now()}
+				start, best := mono.Now(), de.bestAddr
+				deadline := start.Add(directPathSilenceWindow)
+				if err := de.send(0, recoveryTestDataBatch(), packet.GeneveFixedHeaderLength, false); err != nil {
+					t.Fatal(err)
+				}
+				if state := recoveryTestLivenessState(de); state.lastSendData != start || state.liveUntil != deadline {
+					t.Errorf("lastSendData=%v liveUntil=%v, want %v and %v", state.lastSendData, state.liveUntil, start, deadline)
+				}
+				time.Sleep(deadline.Sub(mono.Now()) - time.Nanosecond)
+				synctest.Wait()
+				why, state := recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+				if why != "" || state.freshAfter != 0 || state.liveUntil != deadline {
+					t.Errorf("loss before the window ends: ReSTUN=%q freshAfter=%v liveUntil=%v", why, state.freshAfter, state.liveUntil)
+				}
+				time.Sleep(time.Nanosecond)
+				synctest.Wait()
+				why, state = recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+				if why != "direct-path-lost" || state.freshAfter != deadline || state.trustBestAddrUntil != deadline ||
+					state.bestAddr != best || !state.liveUntil.IsZero() {
+					t.Errorf("at the deadline: ReSTUN=%q freshAfter=%v trust=%v best=%v liveUntil=%v",
+						why, state.freshAfter, state.trustBestAddrUntil, state.bestAddr, state.liveUntil)
+				}
+				for addr, lastPing := range recoveryTestLivenessState(de).lastPing {
+					if lastPing != deadline {
+						t.Errorf("candidate %v lastPing=%v, want %v", addr, lastPing, deadline)
+					}
+				}
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				if state = recoveryTestLivenessState(de); state.freshAfter != deadline {
+					t.Errorf("an untrusted endpoint opened a second episode at %v", state.freshAfter)
+				}
+			})
+		})
+	}
+	// An idle peer has nothing to recover for: its expiry sends no burst and asks
+	// for no new endpoints. The path is untrusted for every reader from then on,
+	// so the next CLI ping reaches every candidate.
+	t.Run("idle-expiry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			publications := make(chan DirectPath, 16)
+			c, de := recoveryTestEndpointFunc(t, true, func(_ key.NodePublic, p DirectPath) { publications <- p })
+			other := netip.MustParseAddrPort("192.0.2.2:5678")
+			de.endpointState[other] = &endpointState{index: 1, lastPing: mono.Now()}
+			start := mono.Now()
+			deadline := start.Add(directPathSilenceWindow)
+			de.lastSendExt = start
+			de.heartbeat()
+			synctest.Wait()
+			time.Sleep(directPathSilenceWindow - time.Nanosecond)
+			synctest.Wait()
+			if state := recoveryTestLivenessState(de); state.liveUntil != deadline || state.freshAfter != 0 {
+				t.Errorf("before the deadline: liveUntil=%v freshAfter=%v", state.liveUntil, state.freshAfter)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			why, state := recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+			if why != "" || !state.liveUntil.IsZero() || state.freshAfter != deadline || state.trustBestAddrUntil != deadline {
+				t.Errorf("idle expiry: ReSTUN=%q liveUntil=%v freshAfter=%v trust=%v, want no ReSTUN, 0, %v, %v",
+					why, state.liveUntil, state.freshAfter, state.trustBestAddrUntil, deadline, deadline)
+			}
+			if state.lastPing[other] != start || state.lastPing[state.bestAddr.ap] != start {
+				t.Errorf("idle expiry pinged candidates: %v", state.lastPing)
+			}
+			if len(publications) != 0 {
+				t.Errorf("idle expiry published %+v", <-publications)
+			}
+			res := &ipnstate.PingResult{}
+			de.discoPing(res, 0, func(*ipnstate.PingResult) {})
+			synctest.Wait()
+			de.mu.Lock()
+			defer de.mu.Unlock()
+			for _, addr := range []netip.AddrPort{state.bestAddr.ap, other} {
+				n := 0
+				for _, sp := range de.sentPing {
+					if sp.to.ap == addr && sp.at == mono.Now() && sp.purpose == pingCLI {
+						n++
+					}
+				}
+				if n != 1 {
+					t.Errorf("CLI ping after the idle expiry reached %v %d times, want 1", addr, n)
+				}
+			}
+		})
+	})
+	// A peer that is idle when the window opens but active when it ends still
+	// fails over at once.
+	t.Run("idle-becomes-active", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			c, de, _ := recoveryTestEndpoint(t, true)
+			start := mono.Now()
+			deadline := start.Add(directPathSilenceWindow)
+			time.Sleep(time.Second)
+			de.mu.Lock()
+			de.lastSendData, de.lastSendExt = mono.Now(), mono.Now()
+			de.mu.Unlock()
+			time.Sleep(deadline.Sub(mono.Now()))
+			synctest.Wait()
+			why, state := recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+			if why != "direct-path-lost" || state.freshAfter != deadline {
+				t.Errorf("idle peer that became active: ReSTUN=%q freshAfter=%v, want direct-path-lost and %v",
+					why, state.freshAfter, deadline)
+			}
+		})
+	})
+	for _, row := range []string{"idle-open-episode", "option-off", "already-untrusted"} {
+		t.Run(row, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				c, de, _ := recoveryTestEndpoint(t, row != "option-off")
+				start := mono.Now()
+				de.lastSendExt = start
+				if row == "option-off" || row == "already-untrusted" {
+					de.lastSendData = start
+				}
+				if row != "option-off" {
+					// An open episode (or an untrusted path) has no silence window:
+					// revalidateLocked and the clears end it.
+					de.mu.Lock()
+					de.stopLivenessLocked()
+					de.trustBestAddrUntil = start
+					if row == "idle-open-episode" {
+						de.freshAfter = start
+					}
+					de.mu.Unlock()
+				}
+				de.heartbeat()
+				synctest.Wait()
+				fresh := recoveryTestLivenessState(de).freshAfter
+				if row != "already-untrusted" {
+					time.Sleep(3*time.Second - time.Nanosecond)
+					synctest.Wait()
+					if state := recoveryTestLivenessState(de); state.lastPing[state.bestAddr.ap] != start {
+						t.Errorf("idle or option-off heartbeat fired before 3s: %v", state.lastPing[state.bestAddr.ap])
+					}
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					if state := recoveryTestLivenessState(de); state.lastPing[state.bestAddr.ap] != mono.Now() {
+						t.Errorf("heartbeat did not fire at 3s: %v", state.lastPing[state.bestAddr.ap])
+					}
+				} else {
+					time.Sleep(2 * time.Second)
+					synctest.Wait()
+				}
+				why, state := recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+				if why != "" || state.freshAfter != fresh || !state.liveUntil.IsZero() {
+					t.Errorf("unexpected loss: ReSTUN=%q freshAfter=%v liveUntil=%v", why, state.freshAfter, state.liveUntil)
+				}
+			})
+		})
+	}
+	// Each accepted pong replaces the timer: the window runs 2.5 s from the
+	// newest pong, whatever the pong's own round trip.
+	for _, latency := range []time.Duration{350 * time.Millisecond, 1500 * time.Millisecond} {
+		for _, lost := range []bool{false, true} {
+			t.Run(fmt.Sprintf("pong-latency=%v/one-lost=%t", latency, lost), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					recoveryTestClock()
+					c, de, _ := recoveryTestEndpoint(t, true)
+					de.lastSendData, de.lastSendExt = mono.Now(), mono.Now()
+					start := mono.Now()
+					de.heartbeat()
+					if lost {
+						time.Sleep(500 * time.Millisecond)
+					}
+					at := mono.Now()
+					time.Sleep(latency)
+					recoveryTestPong(t, de, recoveryTestLivenessState(de).bestAddr.ap, at)
+					pongAt := mono.Now()
+					if state := recoveryTestLivenessState(de); state.liveUntil != pongAt.Add(directPathSilenceWindow) {
+						t.Errorf("liveUntil=%v after the pong, want %v", state.liveUntil, pongAt.Add(directPathSilenceWindow))
+					}
+					// Stop automatic beats to isolate the timer the pong armed.
+					recoveryTestLivenessState(de).heartBeatTimer.Stop()
+					time.Sleep(start.Add(directPathSilenceWindow).Sub(mono.Now()) + time.Nanosecond)
+					synctest.Wait()
+					why, state := recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+					if why != "" || state.freshAfter != 0 {
+						t.Errorf("the replaced timer fired: ReSTUN=%q freshAfter=%v", why, state.freshAfter)
+					}
+					newDeadline := pongAt.Add(directPathSilenceWindow)
+					time.Sleep(newDeadline.Sub(mono.Now()) - time.Nanosecond)
+					synctest.Wait()
+					if why := recoveryTestReSTUN(c); why != "" {
+						t.Errorf("loss before the renewed deadline: ReSTUN=%q", why)
+					}
+					time.Sleep(time.Nanosecond)
+					synctest.Wait()
+					why, state = recoveryTestReSTUN(c), recoveryTestLivenessState(de)
+					if why != "direct-path-lost" || state.freshAfter != newDeadline {
+						t.Errorf("at the renewed deadline: ReSTUN=%q freshAfter=%v, want direct-path-lost and %v",
+							why, state.freshAfter, newDeadline)
+					}
+				})
+			})
+		}
+	}
+	t.Run("episode-retry", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			other := netip.MustParseAddrPort("192.0.2.2:5678")
+			de.addCandidateEndpoint(other, stun.NewTxID())
+			de.noteConnectivityChange() // a rebind opens the episode
+			start := mono.Now()
+			de.lastSendData, de.lastSendExt = start, start
+			de.heartbeat()
+			for i := 1; i < 10; i++ {
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+				if state := recoveryTestLivenessState(de); state.lastPing[other] != mono.Now() {
+					t.Errorf("beat %d candidate lastPing=%v, want %v", i, state.lastPing[other], mono.Now())
+				}
+			}
+			time.Sleep(500 * time.Millisecond)
+			synctest.Wait()
+			if state := recoveryTestLivenessState(de); state.lastPing[other] != start.Add(4500*time.Millisecond) {
+				t.Errorf("candidate limit bypassed after 5s: lastPing=%v", state.lastPing[other])
+			}
+			recoveryTestLivenessState(de).heartBeatTimer.Stop()
+			de.heartBeatTimer = nil
+			if state := recoveryTestLivenessState(de); state.bestAddr.ap.IsValid() {
+				t.Errorf("ping timeout retained the untrusted dead best address %v", state.bestAddr)
+			}
+			recoveryTestPong(t, de, other, mono.Now().Add(-time.Millisecond))
+			// Episode alone uses the normal cadence; a new data send restarts fast beats.
+			if err := de.send(0, recoveryTestDataBatch(), packet.GeneveFixedHeaderLength, false); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(500 * time.Millisecond)
+			synctest.Wait()
+			if state := recoveryTestLivenessState(de); state.heartBeatTimer == nil {
+				t.Error("data after idle did not restart heartbeats")
+			}
+			if state := recoveryTestLivenessState(de); state.lastPing[other] != mono.Now() {
+				t.Errorf("data after idle: heartbeat at %v, want %v", state.lastPing[other], mono.Now())
+			}
+		})
+	})
+	for _, timerState := range []string{"absent", "armed", "stopped", "disabled"} {
+		t.Run("first-data-heartbeat/"+timerState, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				_, de, _ := recoveryTestEndpoint(t, true)
+				start := mono.Now()
+				de.lastSendData = start.Add(-5 * time.Second)
+				switch timerState {
+				case "armed", "stopped":
+					de.heartBeatTimer = time.AfterFunc(heartbeatInterval, de.heartbeat)
+					if timerState == "stopped" {
+						recoveryTestLivenessState(de).heartBeatTimer.Stop()
+					}
+				case "disabled":
+					de.heartbeatDisabled = true
+				default: // "absent" leaves no timer
+				}
+				if err := de.send(0, recoveryTestDataBatch(), packet.GeneveFixedHeaderLength, false); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+				want := mono.Now()
+				if timerState == "disabled" {
+					want = start
+				}
+				state := recoveryTestLivenessState(de)
+				if got := state.lastPing[state.bestAddr.ap]; got != want {
+					t.Errorf("first data heartbeat at %v, want %v", got, want)
+				}
+			})
+		})
+	}
+	for _, reset := range []string{"resetLocked", "stopAndReset"} {
+		t.Run("liveness-timer/"+reset, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				c, de, _ := recoveryTestEndpoint(t, true)
+				de.lastSendData = mono.Now()
+				de.mu.Lock()
+				timer := de.livenessTimer
+				de.mu.Unlock()
+				if timer == nil {
+					t.Fatal("a trusted direct path has no silence timer")
+				}
+				if reset == "resetLocked" {
+					de.mu.Lock()
+					de.resetLocked()
+					de.mu.Unlock()
+				} else {
+					de.stopAndReset()
+				}
+				if timer.Stop() {
+					t.Error("reset left the silence timer running")
+				}
+				time.Sleep(directPathSilenceWindow + time.Second)
+				synctest.Wait()
+				if why := recoveryTestReSTUN(c); why != "" {
+					t.Errorf("reset caused a stale ReSTUN request: %q", why)
+				}
+			})
+		})
+	}
+}
+
+// recoveryTestInject records a ping that was sent to a peer, as startDiscoPingLocked
+// does, and returns its transaction ID. Its timeout never fires.
+func recoveryTestInject(de *endpoint, sp sentPing) stun.TxID {
+	tx := stun.NewTxID()
+	sp.timer = time.NewTimer(time.Hour)
+	sp.timer.Stop()
+	de.mu.Lock()
+	de.sentPing[tx] = sp
+	de.mu.Unlock()
+	return tx
+}
+
+// recoveryTestDeliver delivers the pong for tx from src, holding the Conn lock as
+// the disco receive path does, and reports whether it matched a sent ping.
+func recoveryTestDeliver(de *endpoint, tx stun.TxID, src netip.AddrPort, dk key.DiscoPublic) bool {
+	de.c.mu.Lock()
+	defer de.c.mu.Unlock()
+	return de.handlePongConnLocked(&disco.Pong{TxID: tx, Src: src}, &discoInfo{discoKey: dk}, epAddr{ap: src})
+}
+
+func TestDirectPathRecoverySilenceWindow(t *testing.T) {
+	recoveryTestTimeouts(t)
+	newAddr := netip.MustParseAddrPort("192.0.2.2:5678")
+	// A direct path stays trusted for 2.5 s of silence, however slow its replies.
+	t.Run("silence-inside-the-window-stays-live", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			c, de, _ := recoveryTestEndpoint(t, true)
+			start, best := mono.Now(), de.bestAddr
+			deadline := de.liveUntil
+			if err := de.send(0, recoveryTestDataBatch(), packet.GeneveFixedHeaderLength, false); err != nil {
+				t.Fatal(err)
+			}
+			for _, silence := range []time.Duration{1310 * time.Millisecond, directPathSilenceWindow - time.Nanosecond} {
+				time.Sleep(start.Add(silence).Sub(mono.Now()))
+				synctest.Wait()
+				de.mu.Lock()
+				trusted := de.directTrustedLocked(mono.Now())
+				got, live := de.bestAddr, de.liveUntil
+				de.mu.Unlock()
+				if why := recoveryTestReSTUN(c); why != "" || !trusted || got != best || live != deadline {
+					t.Errorf("%v of silence: ReSTUN=%q trusted=%t best=%v liveUntil=%v, want no ReSTUN, true, %v, %v",
+						silence, why, trusted, got, live, best, deadline)
+				}
+			}
+		})
+	})
+	// The window ends at liveUntil itself: at that instant every reader sees an
+	// untrusted path, one nanosecond earlier a trusted one.
+	t.Run("deadline-is-exclusive", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, _ := recoveryTestEndpoint(t, true)
+			de.mu.Lock()
+			defer de.mu.Unlock()
+			deadline := de.liveUntil
+			for _, row := range []struct {
+				at      mono.Time
+				trusted bool
+			}{{deadline.Add(-time.Nanosecond), true}, {deadline, false}, {deadline.Add(time.Nanosecond), false}} {
+				if got := de.bestAddrTrustedLocked(row.at); got != row.trusted {
+					t.Errorf("bestAddrTrustedLocked(liveUntil%+d)=%t, want %t", row.at.Sub(deadline), got, row.trusted)
+				}
+				if got := de.directTrustedLocked(row.at); got != row.trusted {
+					t.Errorf("directTrustedLocked(liveUntil%+d)=%t, want %t", row.at.Sub(deadline), got, row.trusted)
+				}
+			}
+		})
+	})
+	// onSilenceExpiry can run long after the deadline: the trust bound it stores is
+	// still the deadline, not the time it ran, so the stored minimum holds.
+	t.Run("late-expiry-stores-the-deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			c, de, _ := recoveryTestEndpoint(t, true)
+			best, deadline := de.bestAddr, de.liveUntil
+			de.mu.Lock()
+			de.livenessTimer.Stop()
+			de.lastSendData = mono.Now()
+			de.mu.Unlock()
+			time.Sleep(directPathSilenceWindow + 100*time.Millisecond)
+			de.onSilenceExpiry(best.epAddr, deadline)
+			synctest.Wait()
+			state := recoveryTestLivenessState(de)
+			if state.trustBestAddrUntil != deadline || state.freshAfter != deadline || !state.liveUntil.IsZero() {
+				t.Errorf("late expiry: trust=%v freshAfter=%v liveUntil=%v, want %v, %v, 0",
+					state.trustBestAddrUntil, state.freshAfter, state.liveUntil, deadline, deadline)
+			}
+			if why := recoveryTestReSTUN(c); why != "direct-path-lost" {
+				t.Errorf("late expiry of a peer with data: ReSTUN=%q, want direct-path-lost", why)
+			}
+		})
+	})
+	// A path whose replies take 4 s keeps working through a new peer endpoint:
+	// the replies to pings sent before it are still accepted, and no reply is
+	// lost to a revalidation.
+	t.Run("new-endpoint-on-a-4s-round-trip-path", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			time.Sleep(time.Minute)
+			c, de, validated := recoveryTestEndpoint(t, true)
+			best := de.bestAddr
+			for i := 1; i <= 4; i++ {
+				time.Sleep(time.Second)
+				if i == 2 {
+					de.mu.Lock()
+					de.setEndpointsLocked(views.SliceOf([]netip.AddrPort{best.ap, newAddr}))
+					de.mu.Unlock()
+					synctest.Wait()
+				}
+				recoveryTestPong(t, de, best.ap, mono.Now().Add(-4*time.Second))
+				if want := mono.Now().Add(directPathSilenceWindow); de.liveUntil != want || de.freshAfter != 0 ||
+					de.bestAddr.epAddr != best.epAddr || len(validated) != 0 {
+					t.Errorf("reply %d: liveUntil=%v freshAfter=%v best=%v callbacks=%d, want %v, 0, %v, 0",
+						i, de.liveUntil, de.freshAfter, de.bestAddr, len(validated), want, best)
+				}
+			}
+			if why := recoveryTestReSTUN(c); why != "" {
+				t.Errorf("ReSTUN=%q, want none", why)
+			}
+		})
+	})
+	// onSilenceExpiry can run after the deadline (its timer is slow, or another
+	// mutator holds the lock). Every reader still sees the window as over.
+	for _, row := range []string{"pre-deadline-pong-rejected", "post-deadline-pong-accepted", "bad-endpoint-cutoff-survives"} {
+		t.Run("delayed-expiry/"+row, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				c, de, validated := recoveryTestEndpoint(t, true)
+				best, deadline := de.bestAddr, de.liveUntil
+				de.mu.Lock()
+				de.livenessTimer.Stop()
+				de.mu.Unlock()
+				time.Sleep(directPathSilenceWindow + 100*time.Millisecond)
+				synctest.Wait()
+				if row != "post-deadline-pong-accepted" {
+					at := deadline.Add(-time.Millisecond) // sent before the window ended
+					if row == "bad-endpoint-cutoff-survives" {
+						de.noteBadEndpoint(best.epAddr)
+					}
+					bestAt := de.bestAddrAt
+					recoveryTestPong(t, de, best.ap, at)
+					if row == "pre-deadline-pong-rejected" &&
+						(de.bestAddr != best || de.liveUntil != deadline || de.bestAddrAt != bestAt) {
+						t.Errorf("a reply to a ping sent before the deadline renewed the path: best=%v liveUntil=%v bestAddrAt=%v",
+							de.bestAddr, de.liveUntil, de.bestAddrAt)
+					}
+					if row == "bad-endpoint-cutoff-survives" && de.bestAddr.ap.IsValid() {
+						t.Errorf("a reply to a ping sent before the deadline revived the cleared best %v", de.bestAddr)
+					}
+					if de.freshAfter != 0 && de.freshAfter != deadline || len(validated) != 0 {
+						t.Errorf("freshAfter=%v callbacks=%d, want 0 or %v and 0", de.freshAfter, len(validated), deadline)
+					}
+				} else {
+					recoveryTestPong(t, de, best.ap, deadline.Add(10*time.Millisecond))
+					if want := mono.Now().Add(directPathSilenceWindow); de.liveUntil != want || len(validated) != 1 {
+						t.Errorf("a reply to a ping sent after the deadline: liveUntil=%v callbacks=%d, want %v and 1",
+							de.liveUntil, len(validated), want)
+					}
+				}
+				if why := recoveryTestReSTUN(c); why != "" {
+					t.Errorf("ReSTUN=%q, want none", why)
+				}
+			})
+		})
+	}
+}
+
+// A better candidate takes over on its first pong; any other candidate only
+// when the path in use has gone silent.
+func TestDirectPathRecoveryCandidateSwitch(t *testing.T) {
+	recoveryTestTimeouts(t)
+	loopback := netip.MustParseAddrPort("127.0.0.1:9") // betterAddr prefers it at equal latency
+	other := netip.MustParseAddrPort("192.0.2.2:5678")
+	t.Run("better-switches-on-its-first-pong", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			_, de, validated := recoveryTestEndpoint(t, true)
+			now := mono.Now()
+			de.endpointState[loopback] = &endpointState{index: 1}
+			time.Sleep(50 * time.Millisecond)
+			recoveryTestPong(t, de, loopback, now)
+			if de.bestAddr.ap != loopback || len(validated) != 1 {
+				t.Errorf("best=%v callbacks=%d, want %v and 1", de.bestAddr.ap, len(validated), loopback)
+			}
+		})
+	})
+	t.Run("other-switches-after-the-silence", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			c, de, validated := recoveryTestEndpoint(t, true)
+			best, deadline := de.bestAddr.ap, de.liveUntil
+			de.endpointState[other] = &endpointState{index: 1}
+			start := mono.Now()
+			time.Sleep(50 * time.Millisecond)
+			recoveryTestPong(t, de, other, start)
+			// Read under de.mu: the silence timer fires below and writes liveUntil.
+			de.mu.Lock()
+			gotBest, gotLive := de.bestAddr.ap, de.liveUntil
+			de.mu.Unlock()
+			if gotBest != best || len(validated) != 0 || gotLive != deadline {
+				t.Fatalf("equal-latency pong while trusted: best=%v callbacks=%d liveUntil=%v, want %v, 0, %v",
+					gotBest, len(validated), gotLive, best, deadline)
+			}
+			time.Sleep(deadline.Sub(mono.Now()))
+			synctest.Wait()
+			at := mono.Now() // the first ping sent after the silence ended
+			time.Sleep(50 * time.Millisecond)
+			recoveryTestPong(t, de, other, at)
+			if de.bestAddr.ap != other || len(validated) != 1 {
+				t.Errorf("after the silence: best=%v callbacks=%d, want %v and 1", de.bestAddr.ap, len(validated), other)
+			}
+			if why := recoveryTestReSTUN(c); why != "" {
+				t.Errorf("an idle peer's expiry asked for new endpoints: %q", why)
+			}
+		})
+	})
+}
+
+// A peer relay path keeps upstream's 6.5 s trust: the silence window is for
+// direct paths, and a relay best is not mirrored to DERP inside that time.
+func TestDirectPathRecoveryPeerRelayKeepsTrust(t *testing.T) {
+	recoveryTestTimeouts(t)
+	synctest.Test(t, func(t *testing.T) {
+		recoveryTestClock()
+		_, de, _ := recoveryTestEndpoint(t, true)
+		relay := addrQuality{epAddr: epAddr{ap: netip.MustParseAddrPort("198.51.100.1:3478")}, latency: 10 * time.Millisecond}
+		relay.vni.Set(7)
+		now := mono.Now()
+		de.mu.Lock()
+		de.setBestAddrLocked(relay)
+		de.bestAddrAt = now
+		de.trustBestAddrUntil = now.Add(trustUDPAddrDuration)
+		de.derpAddr = netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)
+		de.mu.Unlock()
+		mirrored := func() bool {
+			de.mu.Lock()
+			defer de.mu.Unlock()
+			udp, derp, _ := de.addrForSendLocked(mono.Now(), false)
+			if udp != relay.epAddr {
+				t.Errorf("addrForSendLocked udp=%v, want the relay %v", udp, relay.epAddr)
+			}
+			return derp.IsValid()
+		}
+		time.Sleep(directPathSilenceWindow + time.Second)
+		if mirrored() {
+			t.Error("a relay best was mirrored to DERP inside the 6.5 s trust")
+		}
+		time.Sleep(trustUDPAddrDuration - (directPathSilenceWindow + time.Second))
+		if mirrored() {
+			t.Error("a relay best was mirrored to DERP at its trust bound")
+		}
+		time.Sleep(time.Nanosecond)
+		if !mirrored() {
+			t.Error("a relay best past its trust was not mirrored to DERP")
+		}
+	})
+}
+
+// A reply is late from pingTimeoutDuration on: it can renew the silence window of
+// the path it came over and does nothing else. From trustUDPAddrDuration on it
+// is not a reply at all.
+func TestDirectPathRecoveryLateReplies(t *testing.T) {
+	recoveryTestTimeouts(t)
+	t.Run("cutoff", func(t *testing.T) {
+		for _, row := range []struct {
+			name  string
+			age   time.Duration
+			known bool
+		}{
+			{"just-late", pingTimeoutDuration, true},
+			{"just-before-the-cutoff", trustUDPAddrDuration - time.Nanosecond, true},
+			{"at-the-cutoff", trustUDPAddrDuration, false},
+			{"long-gone", 10 * time.Second, false},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					recoveryTestClock()
+					time.Sleep(time.Minute)
+					_, de, _ := recoveryTestEndpoint(t, true)
+					best := de.bestAddr.ap
+					const size = 1300
+					metric := getPeerMTUsProbedMetric(pingSizeToPktLen(size, epAddr{ap: best}))
+					before := metric.Value()
+					tx := recoveryTestInject(de, sentPing{
+						to: epAddr{ap: best}, at: mono.Now().Add(-row.age), purpose: pingHeartbeat, size: size,
+					})
+					known := recoveryTestDeliver(de, tx, best, recoveryTestDisco)
+					want := before
+					if row.known {
+						want++
+					}
+					if known != row.known || metric.Value() != want {
+						t.Errorf("reply aged %v: known=%t MTU metric %d->%d, want known=%t and %d",
+							row.age, known, before, metric.Value(), row.known, want)
+					}
+				})
+			})
+		}
+	})
+	type lateRow struct {
+		name    string
+		purpose discoPingPurpose
+		setup   func(de *endpoint, now mono.Time)
+		src     netip.AddrPort // zero: the address the ping went to
+		disco   key.DiscoPublic
+		renews  bool
+	}
+	for _, row := range []lateRow{
+		{name: "heartbeat-renews", purpose: pingHeartbeat, renews: true},
+		{name: "cli-renews-without-its-callback", purpose: pingCLI, renews: true},
+		{name: "path-expired", purpose: pingHeartbeat, setup: func(de *endpoint, _ mono.Time) { de.stopLivenessLocked() }},
+		{name: "other-source", purpose: pingHeartbeat, src: netip.MustParseAddrPort("192.0.2.7:7")},
+		{name: "disco-changed", purpose: pingHeartbeat, disco: key.NewDisco().Public()},
+		{name: "before-the-episode", purpose: pingHeartbeat, setup: func(de *endpoint, now mono.Time) {
+			de.freshAfter = now.Add(-time.Second)
+		}},
+		{name: "before-the-tenure", purpose: pingHeartbeat, setup: func(de *endpoint, now mono.Time) {
+			de.bestAddrSince = now.Add(-3 * time.Second)
+		}},
+		{name: "a-b-a-switch", purpose: pingHeartbeat, setup: func(de *endpoint, _ mono.Time) {
+			prev := de.bestAddr
+			de.setBestAddrLocked(addrQuality{epAddr: epAddr{ap: netip.MustParseAddrPort("192.0.2.9:9")}, latency: time.Millisecond})
+			de.setBestAddrLocked(prev)
+		}},
+		{name: "discovery-ping", purpose: pingDiscovery},
+	} {
+		t.Run("rejections/"+row.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				time.Sleep(time.Minute)
+				publications := make(chan DirectPath, 4)
+				_, de := recoveryTestEndpointFunc(t, true, func(_ key.NodePublic, p DirectPath) { publications <- p })
+				time.Sleep(time.Second) // a renewal now differs from the fixture's state
+				now := mono.Now()
+				best := de.bestAddr
+				de.mu.Lock()
+				de.bestAddrSince = now.Add(-30 * time.Second) // in use well before the ping
+				if row.setup != nil {
+					row.setup(de, now)
+				}
+				de.mu.Unlock()
+				was := recoveryTestLivenessState(de)
+				wasAt := de.bestAddrAt
+				callbacks := make(chan struct{}, 1)
+				sp := sentPing{to: epAddr{ap: best.ap}, at: now.Add(-5200 * time.Millisecond), purpose: row.purpose}
+				if row.purpose == pingCLI {
+					sp.resCB = &pingResultAndCallback{
+						res: &ipnstate.PingResult{}, cb: func(*ipnstate.PingResult) { callbacks <- struct{}{} },
+					}
+				}
+				src, dk := row.src, row.disco
+				if !src.IsValid() {
+					src = best.ap
+				}
+				if dk.IsZero() {
+					dk = recoveryTestDisco
+				}
+				if !recoveryTestDeliver(de, recoveryTestInject(de, sp), src, dk) {
+					t.Fatal("a reply aged 5.2s did not match its ping")
+				}
+				synctest.Wait()
+				got := recoveryTestLivenessState(de)
+				if len(callbacks) != 0 {
+					t.Error("a late reply ran the ping's callback")
+				}
+				if row.renews {
+					wantLive := now.Add(directPathSilenceWindow)
+					if got.liveUntil != wantLive || de.bestAddrAt != now || got.trustBestAddrUntil != now.Add(trustUDPAddrDuration) {
+						t.Errorf("late reply: liveUntil=%v bestAddrAt=%v trust=%v, want %v, %v, %v",
+							got.liveUntil, de.bestAddrAt, got.trustBestAddrUntil, wantLive, now, now.Add(trustUDPAddrDuration))
+					}
+					select {
+					case p := <-publications:
+						if p.Addr != best.ap || p.Changed || p.ValidUntil != wantLive {
+							t.Errorf("published %+v, want %v, not Changed, valid until %v", p, best.ap, wantLive)
+						}
+					default:
+						t.Error("a renewing late reply published nothing")
+					}
+					return
+				}
+				if got.liveUntil != was.liveUntil || de.bestAddrAt != wasAt || got.trustBestAddrUntil != was.trustBestAddrUntil ||
+					got.bestAddr != was.bestAddr || len(publications) != 0 {
+					t.Errorf("a rejected late reply changed state: liveUntil=%v bestAddrAt=%v trust=%v best=%v publications=%d",
+						got.liveUntil, de.bestAddrAt, got.trustBestAddrUntil, got.bestAddr, len(publications))
+				}
+			})
+		})
+	}
+	// A path whose replies take 5.2 s (past the ping timeout) is not removed while
+	// they keep arriving: a ping that times out on a live path is kept, and its
+	// reply renews the window each half-second. The pings' callbacks never run.
+	t.Run("rolling-5200ms-round-trip", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			time.Sleep(time.Minute)
+			publications := make(chan DirectPath, 128)
+			c, de := recoveryTestEndpointFunc(t, true, func(_ key.NodePublic, p DirectPath) { publications <- p })
+			start, best := mono.Now(), de.bestAddr
+			de.mu.Lock()
+			// The replies that were due before the first ping went out kept the path
+			// alive until now; the first reply to a ping sent from here arrives at 5.2s.
+			de.bestAddrSince = start.Add(-time.Minute)
+			de.liveUntil = start.Add(6 * time.Second)
+			de.armSilenceTimerLocked(de.bestAddr.epAddr, start, de.liveUntil)
+			de.lastSendData, de.lastSendExt = start, start
+			de.mu.Unlock()
+			de.heartbeat()
+			callbacks := make(chan struct{}, 8)
+			unknown := make(chan stun.TxID, 64)
+			scheduled := make(map[stun.TxID]bool)
+			for step := 0; step < 40; step++ {
+				de.mu.Lock()
+				de.lastSendData = mono.Now()
+				de.mu.Unlock()
+				if step == 2 || step == 3 {
+					de.discoPing(&ipnstate.PingResult{}, 0, func(*ipnstate.PingResult) { callbacks <- struct{}{} })
+				}
+				de.mu.Lock()
+				for tx, sp := range de.sentPing {
+					if scheduled[tx] || sp.to != best.epAddr || (sp.purpose != pingHeartbeat && sp.purpose != pingCLI) {
+						continue
+					}
+					scheduled[tx] = true
+					time.AfterFunc(sp.at.Add(5200*time.Millisecond).Sub(mono.Now()), func() {
+						if !recoveryTestDeliver(de, tx, best.ap, recoveryTestDisco) {
+							unknown <- tx
+						}
+					})
+				}
+				de.mu.Unlock()
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+			}
+			state := recoveryTestLivenessState(de)
+			if why := recoveryTestReSTUN(c); why != "" || state.bestAddr.epAddr != best.epAddr || state.freshAfter != 0 ||
+				!state.liveUntil.After(mono.Now()) {
+				t.Errorf("rolling replies: ReSTUN=%q best=%v freshAfter=%v liveUntil=%v, want none, %v, 0, a future time",
+					why, state.bestAddr, state.freshAfter, state.liveUntil, best)
+			}
+			if len(callbacks) != 0 || len(unknown) != 0 {
+				t.Errorf("callbacks=%d unmatched replies=%d, want 0 and 0", len(callbacks), len(unknown))
+			}
+			n := len(publications)
+			for range n {
+				if p := <-publications; p.Addr != best.ap || p.Changed {
+					t.Errorf("published %+v, want %v and not Changed", p, best.ap)
+				}
+			}
+			if n == 0 {
+				t.Error("late replies published nothing")
+			}
+		})
+	})
+	// An idle peer has no data and no heartbeat of its own that is faster than the
+	// silence window, so CLI pings alone keep a 5.2 s round-trip path alive: a CLI
+	// ping that times out on a live path is kept, and its late reply renews the
+	// window. The replies to pings sent before the first one here bridge the first
+	// 5.2 s. The pings' callbacks never run past 5.0 s, and nothing is published but
+	// unchanged renewals of the same path.
+	t.Run("rolling-5200ms-round-trip-idle-cli", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			time.Sleep(time.Minute)
+			publications := make(chan DirectPath, 256)
+			c, de := recoveryTestEndpointFunc(t, true, func(_ key.NodePublic, p DirectPath) { publications <- p })
+			best := de.bestAddr
+			de.mu.Lock()
+			de.bestAddrSince = mono.Now().Add(-time.Minute)
+			de.mu.Unlock()
+			callbacks := make(chan struct{}, 64)
+			unknown := make(chan stun.TxID, 64)
+			scheduled := make(map[stun.TxID]bool)
+			for step := 0; step < 40; step++ {
+				if step < 10 {
+					// A CLI ping sent 5.2 s before this step, from before the first
+					// one below: its reply arrives now.
+					tx := recoveryTestInject(de, sentPing{to: best.epAddr, at: mono.Now().Add(-5200 * time.Millisecond), purpose: pingCLI})
+					if !recoveryTestDeliver(de, tx, best.ap, recoveryTestDisco) {
+						unknown <- tx
+					}
+				}
+				de.discoPing(&ipnstate.PingResult{}, 0, func(*ipnstate.PingResult) { callbacks <- struct{}{} })
+				de.mu.Lock()
+				for tx, sp := range de.sentPing {
+					if scheduled[tx] || sp.to != best.epAddr || sp.purpose != pingCLI {
+						continue
+					}
+					scheduled[tx] = true
+					time.AfterFunc(sp.at.Add(5200*time.Millisecond).Sub(mono.Now()), func() {
+						if !recoveryTestDeliver(de, tx, best.ap, recoveryTestDisco) {
+							unknown <- tx
+						}
+					})
+				}
+				de.mu.Unlock()
+				time.Sleep(500 * time.Millisecond)
+				synctest.Wait()
+			}
+			state := recoveryTestLivenessState(de)
+			de.mu.Lock()
+			idle := de.lastSendData.IsZero()
+			de.mu.Unlock()
+			if why := recoveryTestReSTUN(c); !idle || why != "" || state.bestAddr.epAddr != best.epAddr || state.freshAfter != 0 ||
+				!state.liveUntil.After(mono.Now()) {
+				t.Errorf("idle CLI rolling replies: idle=%t ReSTUN=%q best=%v freshAfter=%v liveUntil=%v, want true, none, %v, 0, a future time",
+					idle, why, state.bestAddr, state.freshAfter, state.liveUntil, best)
+			}
+			if len(callbacks) != 0 || len(unknown) != 0 {
+				t.Errorf("idle CLI rolling replies: callbacks=%d unmatched replies=%d, want 0 and 0", len(callbacks), len(unknown))
+			}
+			n := len(publications)
+			for range n {
+				if p := <-publications; p.Addr != best.ap || p.Changed {
+					t.Errorf("idle CLI rolling replies: published %+v, want %v and not Changed", p, best.ap)
+				}
+			}
+			if n == 0 {
+				t.Error("idle CLI rolling replies: late replies published nothing")
+			}
+		})
+	})
+	// A reply that arrives at or past the cutoff is not a pong, whichever ping it
+	// answers: a UDP lifetime probe whose timer stalled past the cutoff ends as
+	// timed out, not as a reply that moves the probe to its next cliff.
+	t.Run("cutoff-ends-a-lifetime-probe-as-timed-out", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			recoveryTestClock()
+			time.Sleep(time.Minute)
+			_, de, _ := recoveryTestEndpoint(t, true)
+			best := de.bestAddr.ap
+			tx := recoveryTestInject(de, sentPing{
+				to: epAddr{ap: best}, at: mono.Now().Add(-trustUDPAddrDuration), purpose: pingHeartbeatForUDPLifetime,
+			})
+			probe := &probeUDPLifetime{config: *defaultProbeUDPLifetimeConfig, cycleActive: true, lastTxID: tx}
+			de.mu.Lock()
+			de.probeUDPLifetime = probe
+			de.mu.Unlock()
+			known := recoveryTestDeliver(de, tx, best, recoveryTestDisco)
+			de.mu.Lock()
+			active, cliff := probe.cycleActive, probe.currentCliff
+			de.mu.Unlock()
+			if known || active || cliff != 0 {
+				t.Errorf("reply aged %v to a lifetime probe: known=%t cycleActive=%t currentCliff=%d, want false, false, 0 (timed out)",
+					trustUDPAddrDuration, known, active, cliff)
+			}
+		})
+	})
+}
+
+// A ping that was sent before bestAddr was last confirmed says nothing about the
+// path that confirmation proved: its timeout leaves bestAddr alone.
+func TestDirectPathRecoveryTimeoutGuard(t *testing.T) {
+	recoveryTestTimeouts(t)
+	for _, row := range []string{"pre-confirmation", "post-confirmation"} {
+		t.Run(row, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recoveryTestClock()
+				time.Sleep(time.Minute)
+				publications := make(chan DirectPath, 8)
+				_, de := recoveryTestEndpointFunc(t, true, func(_ key.NodePublic, p DirectPath) { publications <- p })
+				time.Sleep(time.Second)
+				best := de.bestAddr
+				recoveryTestPong(t, de, best.ap, mono.Now().Add(-time.Millisecond)) // confirms and publishes the path
+				if len(publications) != 1 {
+					t.Fatalf("the confirming pong published %d times, want 1", len(publications))
+				}
+				<-publications
+				confirmedAt := mono.Now()
+				de.mu.Lock()
+				de.stopLivenessLocked() // the window has ended; bestAddr stays for the recovery
+				de.mu.Unlock()
+				at := confirmedAt
+				if row == "pre-confirmation" {
+					at = confirmedAt.Add(-time.Second)
+				}
+				de.discoPingTimeout(recoveryTestInject(de, sentPing{to: best.epAddr, at: at, purpose: pingHeartbeat}))
+				de.mu.Lock()
+				cur := de.bestAddr
+				de.mu.Unlock()
+				if row == "pre-confirmation" {
+					if cur.epAddr != best.epAddr || len(publications) != 0 {
+						t.Errorf("timeout of an obsolete ping: best=%v publications=%d, want %v and 0", cur, len(publications), best)
+					}
+					return
+				}
+				if cur.ap.IsValid() || len(publications) != 1 {
+					t.Fatalf("timeout of a recovery probe: best=%v publications=%d, want cleared and 1", cur, len(publications))
+				}
+				if p := <-publications; p.Addr.IsValid() {
+					t.Errorf("published %+v, want a clear", p)
+				}
+			})
+		})
+	}
+}
 
 func TestProbeUDPLifetimeConfig_Equals(t *testing.T) {
 	tests := []struct {
