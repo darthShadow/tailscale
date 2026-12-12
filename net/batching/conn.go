@@ -82,3 +82,23 @@ type Conn interface {
 	// was disabled as a result of a send error.
 	WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error
 }
+
+// SegmentWriter is implemented by a [Conn] that can send a train of datagrams,
+// already laid out back to back in one buffer, as a single UDP GSO message.
+// It spares the caller the per-datagram buffers and the scatter-gather list
+// that [Conn.WriteBatchTo] takes.
+type SegmentWriter interface {
+	// WriteSegmentsTo sends train to addr as datagrams of segSize bytes each.
+	// The last datagram may be shorter. train carries no Geneve header and no
+	// headroom.
+	//
+	// sent is false, and nothing was written, when the Conn cannot send train
+	// as one GSO message: UDP GSO is off, the sentinel-tail workaround is on,
+	// or train is longer than one message can carry. The caller then sends the
+	// datagrams with [Conn.WriteBatchTo].
+	//
+	// Like WriteBatchTo, it may return a [neterror.ErrUDPGSODisabled] error
+	// if UDP GSO was disabled as a result of a send error. The datagrams were
+	// then sent one by one, and err carries that result.
+	WriteSegmentsTo(train []byte, segSize int, addr netip.AddrPort) (sent bool, err error)
+}
