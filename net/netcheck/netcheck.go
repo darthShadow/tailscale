@@ -98,6 +98,12 @@ type Report struct {
 	OSHasIPv6   bool      // could bind a socket to ::1
 	ICMPv4      bool      // an ICMPv4 round trip completed
 
+	// IPv4SendAttempted is whether the check handed an IPv4 STUN probe to
+	// SendPacket. IPv4CanSend is false both when that send failed and when no
+	// probe was sent at all, for instance when every DERP node has STUN
+	// disabled; this tells the two apart.
+	IPv4SendAttempted bool
+
 	// MappingVariesByDestIP is whether STUN results depend which
 	// STUN server you're talking to (on IPv4).
 	MappingVariesByDestIP opt.Bool
@@ -1644,6 +1650,9 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 	switch probe.proto {
 	case probeIPv4:
 		metricSTUNSend4.Add(1)
+		rs.mu.Lock()
+		rs.report.IPv4SendAttempted = true
+		rs.mu.Unlock()
 	case probeIPv6:
 		metricSTUNSend6.Add(1)
 	default:
