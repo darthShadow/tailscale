@@ -247,6 +247,9 @@ type Conn struct {
 	// noV4Send is whether IPv4 UDP is known to be unable to transmit
 	// at all. This could happen if the socket is in an invalid state
 	// (as can happen on darwin after a network link status change).
+	// It is set only when the last netcheck sent an IPv4 probe and the
+	// send failed; a netcheck that sent none (every DERP node has STUN
+	// disabled) says nothing about the socket.
 	noV4Send atomic.Bool
 
 	// networkUp is whether the network is up (some interface is up
@@ -1167,7 +1170,7 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.lastNetCheckReport.Store(report)
 	c.noV4.Store(!report.IPv4)
 	c.noV6.Store(!report.IPv6)
-	c.noV4Send.Store(!report.IPv4CanSend)
+	c.noV4Send.Store(report.IPv4SendAttempted && !report.IPv4CanSend)
 
 	ni := &tailcfg.NetInfo{
 		DERPLatency:           map[string]float64{},
@@ -1516,7 +1519,13 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		eps = c.endpointTracker.update(time.Now(), eps)
 	}
 
-	for _, ep := range c.staticEndpoints.All() {
+	// SetStaticEndpoints replaces c.staticEndpoints under c.mu while this
+	// function runs unlocked, so read it once under the lock and range over
+	// that copy.
+	c.mu.Lock()
+	staticEndpoints := c.staticEndpoints
+	c.mu.Unlock()
+	for _, ep := range staticEndpoints.All() {
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
@@ -1669,11 +1678,28 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 	return nil
 }
 
+// wireGuardRetryBit is the retry bit of a WireGuard handshake message: bit 31
+// of its little-endian first word, the bit [device.PacketIsRetry] reads.
+const wireGuardRetryBit = 1 << 31
+
 // batchContainsHandshakeRetry reports whether the packet batch contains at least one
-// packet that appears to be a retried handshake.
+// packet that is a retried WireGuard handshake: a handshake initiation or response
+// whose retry bit is set.
+//
+// [device.PacketIsRetry] reads only the retry bit, bit 31 of the little-endian first
+// word. A packet that is not WireGuard can set that bit: in a QUIC short-header packet,
+// byte 3 is part of the connection ID. So a packet counts only when its message type,
+// the first word with the retry bit cleared, is an initiation or a response. A QUIC
+// packet's first byte carries the fixed bit 0x40, so its message type is at least 0x40
+// and never matches.
 func batchContainsHandshakeRetry(buffs [][]byte, offset int) bool {
 	for _, b := range buffs {
-		if device.PacketIsRetry(b[offset:]) {
+		b = b[offset:]
+		if len(b) < 4 || !device.PacketIsRetry(b) {
+			continue
+		}
+		switch binary.LittleEndian.Uint32(b) &^ wireGuardRetryBit {
+		case device.MessageInitiationType, device.MessageResponseType:
 			return true
 		}
 	}
@@ -1904,6 +1930,10 @@ type udpReceiveConfig struct {
 	// The metrics may be nil.
 	directPackets, peerRelayPackets *expvar.Int
 	directBytes, peerRelayBytes     *expvar.Int
+
+	// lifetime ends with the bind Open that owns the receive function.
+	// It may be nil.
+	lifetime *udpReceiveLifetime
 }
 
 const (
@@ -1941,7 +1971,7 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 			if c.connCtx.Err() != nil {
 				return 0, net.ErrClosed
 			}
-			numMsgs, err := ruc.ReadBatch(cfg.socket, slab, batchingPackets)
+			numMsgs, err := ruc.readBatchWithLifetime(cfg.socket, slab, batchingPackets, cfg.lifetime)
 			if err != nil {
 				if neterror.PacketWasTruncated(err) {
 					continue
@@ -3689,8 +3719,9 @@ func (c *Conn) Bind() conn.Bind {
 // The subsequent Close is a real close.
 type connBind struct {
 	*Conn
-	mu     sync.Mutex
-	closed bool
+	mu              sync.Mutex
+	closed          bool
+	receiveLifetime *udpReceiveLifetime
 }
 
 // These are compile-time assertions that connBind implements the wireguard-go
@@ -3727,8 +3758,10 @@ func (c *connBind) Open(ignoredPort uint16) ([]conn.ReceiveFunc, uint16, error) 
 		return nil, 0, errors.New("magicsock: connBind already open")
 	}
 	c.closed = false
+	c.receiveLifetime = new(udpReceiveLifetime)
 	var fns []conn.ReceiveFunc
 	for _, cfg := range c.udpReceiveConfigs() {
+		cfg.lifetime = c.receiveLifetime
 		fns = append(fns, c.mkReceiveFunc(cfg))
 	}
 	fns = append(fns, c.mkReceiveDERPFunc())
@@ -3815,6 +3848,9 @@ func (c *connBind) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.receiveLifetime.mu.Lock()
+	c.receiveLifetime.closed = true
+	c.receiveLifetime.mu.Unlock()
 	// Unblock all outstanding receives.
 	c.pconn4.Close()
 	c.pconn6.Close()
