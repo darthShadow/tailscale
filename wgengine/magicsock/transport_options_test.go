@@ -5,7 +5,9 @@ package magicsock
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"maps"
@@ -17,15 +19,22 @@ import (
 	"time"
 
 	wgconn "github.com/tailscale/wireguard-go/conn"
+	"github.com/tailscale/wireguard-go/device"
+
+	"tailscale.com/derp"
 	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/disco"
 	"tailscale.com/health"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/packet"
+	"tailscale.com/syncs"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tstime/mono"
 	"tailscale.com/types/key"
 	"tailscale.com/types/nettype"
+	"tailscale.com/types/views"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/usermetric"
 )
@@ -109,7 +118,7 @@ func captureDERPDataWrites(c *Conn) chan derpWriteRequest {
 	region := func() *tailcfg.DERPRegion { return c.derpMap.Regions[1] }
 	dc := derphttp.NewRegionClient(c.privateKey, c.logf, c.netMon, region)
 	c.activeDerp = map[tailcfg.DERPRegionID]activeDerp{
-		1: {c: dc, cancel: func() {}, writeCh: ch, lastWrite: new(time.Time)},
+		1: {c: dc, cancel: func() {}, writeCh: ch, discoCh: ch, lastWrite: new(time.Time)},
 	}
 	close(c.derpStarted)
 	return ch
@@ -233,6 +242,126 @@ func TestRelayedDataSentPerPeer(t *testing.T) {
 	}
 }
 
+// countingPacketListener hands out in-memory UDP sockets that count the writes
+// of one payload to one destination.
+type countingPacketListener struct {
+	dst     netip.AddrPort
+	payload []byte
+	writes  atomic.Int64
+}
+
+func (ln *countingPacketListener) ListenPacket(context.Context, string, string) (net.PacketConn, error) {
+	return &countingPacketConn{idlePacketConn: &idlePacketConn{blockForeverConn: newBlockForeverConn()}, ln: ln}, nil
+}
+
+type countingPacketConn struct {
+	*idlePacketConn
+
+	ln *countingPacketListener
+}
+
+func (c *countingPacketConn) WriteToUDPAddrPort(b []byte, a netip.AddrPort) (int, error) {
+	if a == c.ln.dst && bytes.Equal(b, c.ln.payload) {
+		c.ln.writes.Add(1)
+	}
+	return len(b), nil
+}
+
+func (c *countingPacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
+	ua, ok := a.(*net.UDPAddr)
+	if !ok {
+		return 0, fmt.Errorf("countingPacketConn: unsupported address type %T", a)
+	}
+	return c.WriteToUDPAddrPort(b, ua.AddrPort())
+}
+
+// quicShortHeaderPacket returns a QUIC short-header packet as quic-go sends
+// it: the fixed bit 0x40 is set in byte 0, and byte 3, a connection ID byte,
+// is 0x80, the bit [device.PacketIsRetry] reads.
+func quicShortHeaderPacket() []byte {
+	b := make([]byte, 48)
+	b[0] = 0x45
+	b[3] = 0x80
+	return b
+}
+
+// wireGuardHandshakePacket returns a handshake message whose little-endian
+// first word is word: the message type, with wireGuardRetryBit for a retry.
+func wireGuardHandshakePacket(word uint32) []byte {
+	b := make([]byte, 48)
+	binary.LittleEndian.PutUint32(b, word)
+	return b
+}
+
+// batchOf returns one send buffer per payload, each behind the Geneve header
+// space that [Conn.SendTo] expects.
+func batchOf(payloads ...[]byte) [][]byte {
+	buffs := make([][]byte, len(payloads))
+	for i, p := range payloads {
+		buffs[i] = append(make([]byte, packet.GeneveFixedHeaderLength), p...)
+	}
+	return buffs
+}
+
+func TestForcedMirrorIgnoresQUICPackets(t *testing.T) {
+	quic := quicShortHeaderPacket()
+	udp := &countingPacketListener{dst: netip.MustParseAddrPort("192.0.2.5:41641"), payload: quic}
+	peer := key.NewNode().Public()
+	c := newConfiguredTestConn(t, Options{
+		TestOnlyPacketListener: udp,
+		RelayedDataAllowed:     func(key.NodePublic) bool { return false },
+	})
+	captureDERPDataWrites(c)
+	node := (&tailcfg.Node{ID: 1, Key: peer, DiscoKey: key.NewDisco().Public(), HomeDERP: 1}).View()
+	c.mu.Lock()
+	c.upsertPeerLocked(node, debugFlags{}, 1)
+	de, ok := c.peerMap.endpointForNodeKey(peer)
+	c.mu.Unlock()
+	if !ok {
+		t.Fatal("missing peer")
+	}
+	// A trusted direct UDP path, and a DERP home to mirror to.
+	de.mu.Lock()
+	de.bestAddr = addrQuality{ap: udp.dst}
+	de.trustBestAddrUntil = mono.Now().Add(time.Hour)
+	de.mu.Unlock()
+
+	if err := c.SendTo(0, batchOf(quic), de, packet.GeneveFixedHeaderLength); err != nil {
+		t.Fatalf("SendTo: %v", err)
+	}
+	if got := udp.writes.Load(); got != 1 {
+		t.Errorf("UDP copies = %d, want 1", got)
+	}
+	if got := c.DERPDataSuppressed(); got != 0 {
+		t.Errorf("DERPDataSuppressed = %d, want 0", got)
+	}
+}
+
+func TestHandshakeRetryDetection(t *testing.T) {
+	const (
+		initiation = device.MessageInitiationType
+		response   = device.MessageResponseType
+	)
+	quic := quicShortHeaderPacket()
+	for _, tc := range []struct {
+		name  string
+		buffs [][]byte
+		want  bool
+	}{
+		{"initiation with retry bit", batchOf(wireGuardHandshakePacket(initiation | wireGuardRetryBit)), true},
+		{"response with retry bit", batchOf(wireGuardHandshakePacket(response | wireGuardRetryBit)), true},
+		{"initiation without retry bit", batchOf(wireGuardHandshakePacket(initiation)), false},
+		{"response without retry bit", batchOf(wireGuardHandshakePacket(response)), false},
+		{"QUIC short header with byte 3 0x80", batchOf(quic), false},
+		{"QUIC and initiation retry", batchOf(quic, wireGuardHandshakePacket(initiation|wireGuardRetryBit)), true},
+	} {
+		got := batchContainsHandshakeRetry(tc.buffs, packet.GeneveFixedHeaderLength)
+		if got != tc.want {
+			t.Errorf("%s: batchContainsHandshakeRetry = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
 func orderedTestEndpoints(n int) []tailcfg.Endpoint {
 	eps := make([]tailcfg.Endpoint, n)
 	for i := range eps {
@@ -290,6 +419,47 @@ func TestCapEndpointsKeepsExplicitConfFirst(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("endpoint %d = %v, want %v", i, got[i].Addr, want[i].Addr)
 		}
+	}
+}
+
+func TestStaticEndpointsDuringEndpointRefresh(t *testing.T) {
+	c := newTestConn(t)
+	first := netip.MustParseAddrPort("198.51.100.4:51820")
+	second := netip.MustParseAddrPort("203.0.113.7:50000")
+	sets := []views.Slice[netip.AddrPort]{
+		views.SliceOf([]netip.AddrPort{first}),
+		views.SliceOf([]netip.AddrPort{first, second}),
+	}
+	const rounds = 200
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range rounds {
+			eps, err := c.determineEndpoints(context.Background())
+			if err != nil {
+				t.Errorf("determineEndpoints: %v", err)
+				return
+			}
+			for _, ep := range eps {
+				if ep.Type == tailcfg.EndpointExplicitConf && ep.Addr != first && ep.Addr != second {
+					t.Errorf("unexpected explicit endpoint %v", ep.Addr)
+					return
+				}
+			}
+		}
+	}()
+	// Keep replacing the set until the refresh loop ends, and at least rounds
+	// times: a writer that finishes first leaves every later read ordered
+	// after it by the connection lock, and the race goes unseen.
+	for i := 0; ; i++ {
+		select {
+		case <-done:
+			if i >= rounds {
+				return
+			}
+		default:
+		}
+		c.SetStaticEndpoints(sets[i%2])
 	}
 }
 
@@ -354,6 +524,78 @@ func TestCallMeMaybeEndpointCap(t *testing.T) {
 	}
 }
 
+// A relay writer that has fallen behind drops no discovery message, whether
+// other discovery messages or data packets are queued behind it, and it still
+// writes the data.
+func TestStalledRelayWriterKeepsDiscovery(t *testing.T) {
+	const discos = 2 * derpWriteQueueDepth
+	const discoMark, dataMark = 1, 2
+	t.Setenv("TS_DEBUG_DERP_PER_CLIENT_SEND_QUEUE_DEPTH", "256") // the server drops none
+	s := derpserver.New(key.NewNode(), t.Logf)
+	t.Cleanup(func() { _ = s.Close() })
+	dial := func(ctx context.Context, _ string) (net.Conn, error) {
+		client, peer := net.Pipe()
+		brw := bufio.NewReadWriter(bufio.NewReader(peer), bufio.NewWriter(peer))
+		go s.Accept(t.Context(), peer, brw, "127.0.0.1:1") //nolint:contextcheck // the server side outlives the dial
+		return client, nil
+	}
+	c := newConfiguredTestConn(t, Options{
+		TestOnlyPacketListener: idlePacketListener{},
+		SignalingRegions:       map[int]SignalingRegion{1: {Dial: dial}},
+	})
+
+	rxKey := key.NewNode()
+	rx := derphttp.NewRegionClient(rxKey, t.Logf, netmon.NewStatic(), func() *tailcfg.DERPRegion {
+		return signalingDERPMap().Regions[1]
+	})
+	rx.StreamDial = dial
+	t.Cleanup(func() { _ = rx.Close() })
+	if _, err := rx.Recv(); err != nil { // the server now knows the receiver
+		t.Fatal(err)
+	}
+
+	// The writer starts once the region's previous connection has closed.
+	previous := syncs.NewWaitGroupChan()
+	previous.Add(1)
+	c.mu.Lock()
+	c.derpMap = signalingDERPMap()
+	c.derpMapAtomic.Store(c.derpMap)
+	c.activeDerp = map[tailcfg.DERPRegionID]activeDerp{}
+	c.prevDerp = map[tailcfg.DERPRegionID]*syncs.WaitGroupChan{1: previous}
+	close(c.derpStarted)
+	c.mu.Unlock()
+
+	relay := netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)
+	for _, mark := range []byte{discoMark, dataMark} {
+		for range discos {
+			sent, err := c.sendAddr(relay, rxKey.Public(), []byte{mark}, mark == discoMark, false)
+			if !sent || err != nil {
+				t.Fatalf("sendAddr: sent=%t err=%v", sent, err)
+			}
+		}
+	}
+	previous.Decr()
+
+	got := map[byte]int{}
+	giveUp := time.AfterFunc(10*time.Second, func() { _ = rx.Close() })
+	defer giveUp.Stop()
+	for got[discoMark] < discos || got[dataMark] < derpWriteQueueDepth {
+		m, err := rx.Recv()
+		if err != nil {
+			break
+		}
+		if pkt, ok := m.(derp.ReceivedPacket); ok {
+			got[pkt.Data[0]]++
+		}
+	}
+	if got[discoMark] != discos {
+		t.Errorf("delivered %d of %d discovery messages", got[discoMark], discos)
+	}
+	if got[dataMark] != derpWriteQueueDepth {
+		t.Errorf("delivered %d data packets, want the %d that their queue holds", got[dataMark], derpWriteQueueDepth)
+	}
+}
+
 func TestSignalingRegionDial(t *testing.T) {
 	s := derpserver.New(key.NewNode(), t.Logf)
 	defer func() { _ = s.Close() }()
@@ -372,7 +614,7 @@ func TestSignalingRegionDial(t *testing.T) {
 	a, b := newPacketListenerTestConn(t, opts), newPacketListenerTestConn(t, opts)
 	for _, c := range []*Conn{a, b} {
 		c.SetDERPMapWithoutReSTUN(signalingDERPMap())
-		if ch := c.derpWriteChanForRegion(1, key.NodePublic{}); ch == nil {
+		if ch := c.derpWriteChanForRegion(1, key.NodePublic{}, false); ch == nil {
 			t.Fatal("missing region")
 		}
 		c.mu.Lock()

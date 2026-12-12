@@ -33,7 +33,8 @@ import (
 // all reads and writes on the net.Conn will be cancelled.
 //
 // If a message is read that is not of the correct type, the connection
-// will be closed with StatusUnsupportedData and an error will be returned.
+// is dropped without a close handshake, so the peer receives no close
+// status, and an error is returned.
 //
 // Close will close the *websocket.Conn with StatusNormalClosure.
 //
@@ -163,7 +164,10 @@ func (c *netConn) Read(p []byte) (int, error) {
 		}
 		if typ != c.msgType {
 			err := fmt.Errorf("unexpected frame type read (expected %v): %v", c.msgType, typ)
-			c.c.Close(websocket.StatusUnsupportedData, err.Error())
+			// Not Close: its handshake first reads the rest of this
+			// frame with no deadline, so a peer that sends part of it
+			// and stops would hold Read.
+			_ = c.c.CloseNow()
 			return 0, err
 		}
 		c.reader = r

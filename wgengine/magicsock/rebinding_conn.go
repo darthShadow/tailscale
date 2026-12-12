@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"tailscale.com/control/controlknobs"
@@ -32,6 +33,13 @@ type socketGroup struct {
 	// Subject to OS capabilities and state, conns[bound:] connections may
 	// be backed by a [blockForeverConn].
 	bound int
+}
+
+// udpReceiveLifetime belongs to one bind Open. Its mutex coordinates the socket
+// snapshot for each read attempt with Close ending that Open's lifetime.
+type udpReceiveLifetime struct {
+	mu     sync.Mutex
+	closed bool
 }
 
 // RebindingUDPConn is a UDP socket that can be re-bound.
@@ -102,19 +110,6 @@ func (c *RebindingUDPConn) sendConn(flow int) (int, nettype.PacketConn) {
 	}
 	i := int(uint(flow) % uint(g.bound))
 	return i, g.conns[i]
-}
-
-func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn, b []byte) (int, netip.AddrPort, error) {
-	for {
-		n, addr, err := pconn.ReadFromUDPAddrPort(b)
-		if err != nil {
-			if cur := c.currentConn(i); cur != pconn {
-				pconn = cur
-				continue
-			}
-		}
-		return n, addr, err
-	}
 }
 
 // WriteWireGuardBatchTo writes buffs to addr. It serves primarily as an alias
@@ -196,20 +191,43 @@ func onlyTurnedGSOOff(err error) bool {
 // packet operations if c.pconn is not a [batching.Conn].
 // It reads from socket i.
 func (c *RebindingUDPConn) ReadBatch(i int, slab []byte, batchingPackets []batching.ReceivedPacket) (int, error) {
+	return c.readBatchWithLifetime(i, slab, batchingPackets, nil)
+}
+
+// readBatchWithLifetime reads from socket i. It checks lifetime before each socket
+// snapshot, including replacement retries. A nil lifetime leaves reads
+// independent of a bind Open.
+func (c *RebindingUDPConn) readBatchWithLifetime(
+	i int, slab []byte, batchingPackets []batching.ReceivedPacket, lifetime *udpReceiveLifetime,
+) (int, error) {
 	for {
-		pconn := c.connAt(i)
-		b, ok := pconn.(batching.Conn)
-		if !ok {
-			n, ap, err := c.readFromWithInitPconn(i, pconn, slab)
+		var pconn nettype.PacketConn
+		if lifetime != nil {
+			lifetime.mu.Lock()
+			if lifetime.closed {
+				lifetime.mu.Unlock()
+				return 0, net.ErrClosed
+			}
+			pconn = c.connAt(i)
+			lifetime.mu.Unlock()
+		} else {
+			pconn = c.connAt(i)
+		}
+		var n int //nolint:varnamelen // upstream's name, which its retained lines below use
+		var err error
+		if b, ok := pconn.(batching.Conn); ok {
+			n, err = b.ReadBatch(slab, batchingPackets)
+		} else {
+			var ap netip.AddrPort
+			n, ap, err = pconn.ReadFromUDPAddrPort(slab)
 			if err == nil {
 				batchingPackets[0].Offset = 0
 				batchingPackets[0].Size = n
 				batchingPackets[0].Source = netaddr.Unmap(ap)
 				return 1, nil
 			}
-			return 0, err
+			n = 0
 		}
-		n, err := b.ReadBatch(slab, batchingPackets)
 		if err != nil && pconn != c.currentConn(i) {
 			continue
 		}

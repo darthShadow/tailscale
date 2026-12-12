@@ -2026,6 +2026,292 @@ func TestRebindStress(t *testing.T) {
 	}
 }
 
+// A report that is not newer than the stored one leaves it in place and
+// returns.
+func TestAddNetcheckReportForTestKeepsANewerReport(t *testing.T) {
+	c := newConfiguredTestConn(t, Options{})
+	now := time.Now()
+	c.AddNetcheckReportForTest(signalingDERPMap(), &netcheck.Report{}, now)
+	done := make(chan struct{})
+	go func() {
+		c.AddNetcheckReportForTest(signalingDERPMap(), &netcheck.Report{}, now.Add(-time.Second))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("AddNetcheckReportForTest did not return for an older report")
+	}
+	if got := c.GetLastNetcheckReport(t.Context()); !got.Now.Equal(now) {
+		t.Errorf("last report is from %v, want the newer one from %v", got.Now, now)
+	}
+}
+
+func TestLocalEndpointAddrPorts(t *testing.T) {
+	v4 := netip.MustParseAddr("192.168.1.5")
+	v6 := netip.MustParseAddr("2001:db8::5")
+	v4in6 := netip.MustParseAddr("::ffff:192.168.1.5")
+	ap := netip.MustParseAddrPort
+	tests := []struct {
+		name         string
+		ips          []netip.Addr
+		port4, port6 uint16
+		want         []netip.AddrPort
+	}{
+		{
+			name:  "same_port",
+			ips:   []netip.Addr{v4, v6},
+			port4: 41641,
+			port6: 41641,
+			want:  []netip.AddrPort{ap("192.168.1.5:41641"), ap("[2001:db8::5]:41641")},
+		},
+		{
+			// With no configured port, pconn4 and pconn6 get unrelated
+			// ephemeral ports; each address must carry its own family's.
+			name:  "different_ports",
+			ips:   []netip.Addr{v4, v6},
+			port4: 58766,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766"), ap("[2001:db8::5]:63859")},
+		},
+		{
+			name:  "no_ipv6_socket",
+			ips:   []netip.Addr{v4, v6},
+			port4: 58766,
+			port6: 0,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766")},
+		},
+		{
+			name:  "no_ipv4_socket",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("[2001:db8::5]:63859")},
+		},
+		{
+			name:  "no_sockets",
+			ips:   []netip.Addr{v4, v6},
+			port4: 0,
+			port6: 0,
+			want:  nil,
+		},
+		{
+			name:  "ipv4_mapped_ipv6",
+			ips:   []netip.Addr{v4in6, v6},
+			port4: 58766,
+			port6: 63859,
+			want:  []netip.AddrPort{ap("192.168.1.5:58766"), ap("[2001:db8::5]:63859")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := localEndpointAddrPorts(tt.ips, tt.port4, tt.port6)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+type fakeLocalAddrConn struct {
+	*blockForeverConn
+
+	addr *net.UDPAddr
+}
+
+func (c *fakeLocalAddrConn) LocalAddr() net.Addr {
+	return c.addr
+}
+
+func TestDetermineEndpointsLocalPorts(t *testing.T) {
+	if !hasUDPTransport {
+		t.Skip("UDP transport disabled")
+	}
+	ipnet := func(cidr string) *net.IPNet {
+		t.Helper()
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.IP = ip
+		return n
+	}
+	localEp := func(s string) tailcfg.Endpoint {
+		return tailcfg.Endpoint{
+			Addr: netip.MustParseAddrPort(s),
+			Type: tailcfg.EndpointLocal,
+		}
+	}
+	stdIfaces := []netmon.Interface{
+		{
+			Interface: &net.Interface{
+				Index: 1,
+				MTU:   1500,
+				Name:  "en0",
+				Flags: net.FlagUp | net.FlagBroadcast | net.FlagMulticast,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("192.168.1.5/24"),
+				ipnet("2001:db8::5/64"),
+			},
+		},
+		{
+			Interface: &net.Interface{
+				Index: 2,
+				MTU:   65536,
+				Name:  "lo0",
+				Flags: net.FlagUp | net.FlagLoopback,
+			},
+			AltAddrs: []net.Addr{
+				ipnet("127.0.0.1/8"),
+				ipnet("::1/128"),
+			},
+		},
+	}
+	loopbackOnly := []netmon.Interface{stdIfaces[1]}
+
+	var curIfaces []netmon.Interface
+	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
+		return curIfaces, nil
+	})
+	t.Cleanup(func() { netmon.RegisterInterfaceGetter(nil) })
+
+	tests := []struct {
+		name   string
+		ifaces []netmon.Interface
+		addr4  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		addr6  *net.UDPAddr // nil simulates unbound socket (blockForeverConn)
+		close4 bool
+		close6 bool
+		want   []tailcfg.Endpoint
+	}{
+		{
+			name:   "different_ports",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  nil,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "no_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "no_sockets",
+			ifaces: stdIfaces,
+			addr4:  nil,
+			addr6:  nil,
+			want:   nil,
+		},
+		{
+			name:   "closed_ipv6_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close6: true,
+			want: []tailcfg.Endpoint{
+				localEp("192.168.1.5:58766"),
+			},
+		},
+		{
+			name:   "closed_ipv4_socket",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			close4: true,
+			want: []tailcfg.Endpoint{
+				localEp("[2001:db8::5]:63859"),
+			},
+		},
+		{
+			name:   "loopback_fallback",
+			ifaces: loopbackOnly,
+			addr4:  &net.UDPAddr{IP: net.IPv4zero, Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6unspecified, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+				localEp("[::1]:63859"),
+			},
+		},
+		{
+			name:   "bound_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			want: []tailcfg.Endpoint{
+				localEp("127.0.0.1:58766"),
+			},
+		},
+		{
+			name:   "closed_specific_v4",
+			ifaces: stdIfaces,
+			addr4:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 58766},
+			addr6:  &net.UDPAddr{IP: net.IPv6loopback, Port: 63859},
+			close4: true,
+			want:   nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			curIfaces = tt.ifaces
+			c := newConn(t.Logf)
+			c.cloudInfo = nil
+
+			bind := func(ruc *RebindingUDPConn, network string, addr *net.UDPAddr) {
+				ruc.mu.Lock()
+				defer ruc.mu.Unlock()
+				if addr == nil {
+					ruc.setConnLocked(nil, 1, "", nil)
+					return
+				}
+				pc := &fakeLocalAddrConn{
+					blockForeverConn: newBlockForeverConn(),
+					addr:             addr,
+				}
+				ruc.setConnLocked([]nettype.PacketConn{pc}, 1, network, nil)
+			}
+			bind(&c.pconn4, "udp4", tt.addr4)
+			bind(&c.pconn6, "udp6", tt.addr6)
+			t.Cleanup(func() {
+				_ = c.pconn4.Close()
+				_ = c.pconn6.Close()
+			})
+			if tt.close4 {
+				_ = c.pconn4.Close()
+			}
+			if tt.close6 {
+				_ = c.pconn6.Close()
+			}
+
+			got, err := c.determineEndpoints(t.Context())
+			if err != nil {
+				t.Fatalf("determineEndpoints: %v", err)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("determineEndpoints = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEndpointSetsEqual(t *testing.T) {
 	s := func(ports ...uint16) (ret []tailcfg.Endpoint) {
 		for _, port := range ports {
@@ -2533,6 +2819,196 @@ func TestRebindingUDPConnCloseErrors(t *testing.T) {
 				t.Errorf("closeLocked() = %v, want nil", err)
 			}
 		})
+	}
+}
+
+// bindReceiveTestConn controls error delivery independently of socket closure.
+type bindReceiveTestConn struct {
+	*blockForeverConn
+
+	t        *testing.T
+	lifetime *udpReceiveLifetime
+	entered  chan struct{}
+	release  chan struct{}
+	packets  chan []byte
+	closed   chan struct{}
+	once     sync.Once
+}
+
+func newBindReceiveTestConn(t *testing.T) *bindReceiveTestConn {
+	t.Helper()
+	return &bindReceiveTestConn{
+		t:                t,
+		blockForeverConn: newBlockForeverConn(),
+		entered:          make(chan struct{}, 8), release: make(chan struct{}),
+		packets: make(chan []byte, 8), closed: make(chan struct{}),
+	}
+}
+
+func (c *bindReceiveTestConn) Close() error {
+	c.once.Do(func() {
+		if c.lifetime != nil {
+			c.lifetime.mu.Lock()
+			if !c.lifetime.closed {
+				c.t.Error("socket closed before bind receive lifetime ended")
+			}
+			c.lifetime.mu.Unlock()
+		}
+		close(c.closed)
+	})
+	return nil
+}
+
+func (c *bindReceiveTestConn) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	c.entered <- struct{}{}
+	select {
+	case p := <-c.packets:
+		return copy(b, p), netip.MustParseAddrPort("192.0.2.1:1234"), nil
+	case <-c.closed:
+		<-c.release
+		return 0, netip.AddrPort{}, net.ErrClosed
+	}
+}
+
+type bindReceiveBatchTestConn struct{ *bindReceiveTestConn }
+
+func (c *bindReceiveBatchTestConn) ReadBatch(slab []byte, packets []batching.ReceivedPacket) (int, error) {
+	n, ap, err := c.ReadFromUDPAddrPort(slab)
+	if err != nil {
+		return 0, err
+	}
+	packets[0] = batching.ReceivedPacket{Size: n, Source: ap}
+	return 1, nil
+}
+
+func (*bindReceiveBatchTestConn) WriteBatchTo([][]byte, netip.AddrPort, packet.GeneveHeader, int) error {
+	return errors.New("unexpected batch write")
+}
+
+func TestBindReceiveLifetime(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		for _, family := range []int{0, 1} {
+			for _, schedule := range []string{"delayed-error", "late-start", "open-replacement", "reopen"} {
+				t.Run(fmt.Sprintf("batch=%t/ipv%d/%s", batch, 4+2*family, schedule), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						c := newConn(t.Logf)
+						//nolint:fatcontext // c is a new Conn in every subtest
+						c.connCtx, c.connCtxCancel = context.WithCancel(t.Context())
+						t.Cleanup(c.connCtxCancel)
+						c.health = health.NewTracker(eventbustest.NewBus(t))
+						c.metrics = new(metrics)
+						c.havePrivateKey.Store(true)
+						c.pconn4.setConnLocked([]nettype.PacketConn{newBlockForeverConn()}, 1, "", nil)
+						c.pconn6.setConnLocked([]nettype.PacketConn{newBlockForeverConn()}, 1, "", nil)
+						ruc := []*RebindingUDPConn{&c.pconn4, &c.pconn6}[family]
+						var current *bindReceiveTestConn
+						install := func(pc *bindReceiveTestConn) {
+							var p nettype.PacketConn = pc
+							if batch {
+								p = &bindReceiveBatchTestConn{pc}
+							}
+							ruc.mu.Lock()
+							_ = ruc.closeLocked() // only the receive lifetime is under test
+							ruc.setConnLocked([]nettype.PacketConn{p}, 1, "", nil)
+							ruc.mu.Unlock()
+							current = pc
+						}
+						original, replacement := newBindReceiveTestConn(t), newBindReceiveTestConn(t)
+						defer func() { _ = original.Close() }()
+						defer func() { _ = replacement.Close() }()
+						defer close(replacement.release)
+						install(original)
+						open := func() []wgconn.ReceiveFunc {
+							fns, _, err := c.bind.Open(0)
+							if err != nil {
+								t.Fatal(err)
+							}
+							return fns
+						}
+						closeBind := func(fns []wgconn.ReceiveFunc) {
+							// Arm the ordering assertion only for bind Close; an open-bind
+							// socket replacement legitimately closes its old socket.
+							current.lifetime = c.bind.receiveLifetime
+							if err := c.bind.Close(); err != nil {
+								t.Fatal(err)
+							}
+							// Drain the real DERP sentinel before another Open/Close.
+							slab := make([]byte, batching.ReadSlabMultiple)
+							packets := make([]wgconn.ReceivedPacket, batching.MinimumReadBatchSize)
+							if _, err := fns[2](slab, packets); !errors.Is(err, net.ErrClosed) {
+								t.Fatalf("DERP receive after Close = %v, want net.ErrClosed", err)
+							}
+							if len(c.derpRecvCh) != 0 {
+								t.Fatal("DERP sentinel not drained")
+							}
+						}
+						fns := open()
+						type result struct {
+							n    int
+							err  error
+							data string
+						}
+						start := func(fn wgconn.ReceiveFunc) <-chan result {
+							done := make(chan result, 1)
+							go func() {
+								slab := make([]byte, batching.ReadSlabMultiple)
+								packets := make([]wgconn.ReceivedPacket, batching.MinimumReadBatchSize)
+								n, err := fn(slab, packets)
+								first := packets[0]
+								done <- result{n, err, string(slab[first.Offset : first.Offset+first.Size])}
+							}()
+							return done
+						}
+						check := func(done <-chan result, wantClosed bool) {
+							t.Helper()
+							synctest.Wait()
+							select {
+							case got := <-done:
+								if wantClosed {
+									if got.n != 0 || !errors.Is(got.err, net.ErrClosed) {
+										t.Errorf("receive = %+v, want 0, net.ErrClosed", got)
+									}
+								} else if got.n != 1 || got.err != nil || got.data != "wireguard" {
+									t.Errorf("receive = %+v, want replacement packet", got)
+								}
+							default:
+								t.Fatal("receive remains blocked after controlled replacement")
+							}
+						}
+						var done <-chan result
+						if schedule != "late-start" {
+							done = start(fns[family])
+							<-original.entered
+						}
+						if schedule != "open-replacement" {
+							closeBind(fns)
+						}
+						install(replacement)
+						for range 3 {
+							replacement.packets <- []byte("wireguard")
+						}
+						if schedule == "reopen" {
+							newFns := open()
+							check(start(newFns[family]), false)
+							close(original.release)
+							check(done, true)
+							check(start(fns[family]), true)
+							check(start(newFns[family]), false)
+							closeBind(newFns)
+						} else {
+							close(original.release)
+							if schedule == "late-start" {
+								done = start(fns[family])
+							}
+							check(done, schedule != "open-replacement")
+							if schedule == "open-replacement" {
+								closeBind(fns)
+							}
+						}
+					})
+				})
+			}
+		}
 	}
 }
 

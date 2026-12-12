@@ -19,9 +19,11 @@ import (
 
 	"tailscale.com/derp"
 	"tailscale.com/net/netmon"
+	"tailscale.com/net/stun"
 	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tstest/nettest"
+	"tailscale.com/types/opt"
 )
 
 func newTestClient(t testing.TB) *Client {
@@ -98,18 +100,71 @@ func TestMultiGlobalAddressMapping(t *testing.T) {
 	port2 := netip.MustParseAddrPort("127.0.0.1:2345")
 	port3 := netip.MustParseAddrPort("127.0.0.1:3456")
 	// First report for port1
-	rs.addNodeLatency(derpNode, port1, 10*time.Millisecond)
+	rs.addNodeLatency(derpNode, port1, netip.Addr{}, 10*time.Millisecond)
 	// Singular report for port2
-	rs.addNodeLatency(derpNode, port2, 11*time.Millisecond)
+	rs.addNodeLatency(derpNode, port2, netip.Addr{}, 11*time.Millisecond)
 	// Duplicate reports for port3
-	rs.addNodeLatency(derpNode, port3, 12*time.Millisecond)
-	rs.addNodeLatency(derpNode, port3, 13*time.Millisecond)
+	rs.addNodeLatency(derpNode, port3, netip.Addr{}, 12*time.Millisecond)
+	rs.addNodeLatency(derpNode, port3, netip.Addr{}, 13*time.Millisecond)
 
 	r := rs.report
 	v4Addrs, _ := r.GetGlobalAddrs()
 	wantV4Addrs := []netip.AddrPort{port1, port3}
 	if !slices.Equal(v4Addrs, wantV4Addrs) {
 		t.Errorf("got global addresses: %v, want %v", v4Addrs, wantV4Addrs)
+	}
+}
+
+// TestMappingVariesByDestIPNeedsTwoDestinations: a retransmit puts two replies
+// from one server in flight, and only replies from two destination IP addresses
+// show that the mapping does not vary between them.
+func TestMappingVariesByDestIPNeedsTwoDestinations(t *testing.T) {
+	var sent []stun.TxID
+	c := &Client{
+		Logf: t.Logf,
+		SendPacket: func(pkt []byte, _ netip.AddrPort) (int, error) {
+			tx, err := stun.ParseBindingRequest(pkt)
+			if err != nil {
+				t.Error(err)
+			}
+			sent = append(sent, tx)
+			return len(pkt), nil
+		},
+	}
+	rs := &reportState{c: c, report: newReport(), inFlight: map[stun.TxID]func(netip.AddrPort){}}
+	c.curState = rs
+	dm := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+		1: {RegionID: 1, Nodes: []*tailcfg.DERPNode{
+			{Name: "a", RegionID: 1, IPv4: "198.51.100.1"},
+			{Name: "a-other-port", RegionID: 1, IPv4: "198.51.100.1", STUNPort: 3479},
+		}},
+		2: {RegionID: 2, Nodes: []*tailcfg.DERPNode{{Name: "b", RegionID: 2, IPv4: "198.51.100.2"}}},
+	}}
+	mapped := netip.MustParseAddrPort("192.0.2.1:1234")
+	remapped := netip.MustParseAddrPort("192.0.2.1:5678")
+	replies := []struct {
+		node   string
+		mapped netip.AddrPort
+		want   opt.Bool
+	}{
+		{"a", mapped, ""},
+		{"a", mapped, ""},
+		{"a-other-port", mapped, ""},
+		{"b", mapped, "false"},
+		{"b", remapped, "true"},
+	}
+	// Send every probe before the first reply, as retransmits are.
+	for _, r := range replies {
+		rs.runProbe(t.Context(), dm, probe{node: r.node, proto: probeIPv4}, func() {})
+	}
+	if len(sent) != len(replies) {
+		t.Fatalf("sent %d probes, want %d", len(sent), len(replies))
+	}
+	for i, r := range replies {
+		c.ReceiveSTUNPacket(stun.Response(sent[i], r.mapped), netip.AddrPort{})
+		if got := rs.report.MappingVariesByDestIP; got != r.want {
+			t.Errorf("after reply %d, from %q: MappingVariesByDestIP = %q, want %q", i+1, r.node, got, r.want)
+		}
 	}
 }
 
@@ -127,7 +182,10 @@ func TestSTUNResponseProvesCanSend(t *testing.T) {
 				c:      newTestClient(t),
 				report: newReport(),
 			}
-			rs.addNodeLatency(&tailcfg.DERPNode{RegionID: 1}, netip.MustParseAddrPort(test.addr), time.Millisecond)
+			rs.addNodeLatency(
+				&tailcfg.DERPNode{RegionID: 1}, netip.MustParseAddrPort(test.addr),
+				netip.Addr{}, time.Millisecond,
+			)
 			if !test.got(rs.report) {
 				t.Errorf("STUN response from %v did not set %sCanSend", test.addr, test.name)
 			}

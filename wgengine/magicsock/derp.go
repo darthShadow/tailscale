@@ -92,12 +92,23 @@ func (c *Conn) fallbackDERPRegionForPeer(peer key.NodePublic) (regionID tailcfg.
 type activeDerp struct {
 	c       *derphttp.Client
 	cancel  context.CancelFunc
-	writeCh chan derpWriteRequest
+	writeCh chan derpWriteRequest // data packets
+	discoCh chan derpWriteRequest // discovery messages
 	// lastWrite is the time of the last request for its write
 	// channel (currently even if there was no write).
 	// It is always non-nil and initialized to a non-zero Time.
 	lastWrite  *time.Time
 	createTime time.Time
+}
+
+// queue returns the write queue for a discovery message or for a data packet.
+//
+//nolint:revive // flag-parameter: the flag only picks which of the two queues
+func (ad activeDerp) queue(isDisco bool) chan derpWriteRequest {
+	if isDisco {
+		return ad.discoCh
+	}
+	return ad.writeCh
 }
 
 var (
@@ -203,7 +214,9 @@ func (c *Conn) maybeSetNearestDERP(report *netcheck.Report, force bool) (preferr
 	if preferredDERP != myDerp {
 		c.logf(
 			"magicsock: home DERP changing from derp-%d [%dms] to derp-%d [%dms] (forced=%t)",
-			c.myDerp, report.RegionLatency[myDerp].Milliseconds(), preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force)
+			myDerp, report.RegionLatency[myDerp].Milliseconds(),
+			preferredDERP, report.RegionLatency[preferredDERP].Milliseconds(), force,
+		)
 	}
 	if !c.setNearestDERP(preferredDERP) {
 		preferredDERP = 0
@@ -310,10 +323,10 @@ func (c *Conn) goDerpConnect(regionID tailcfg.DERPRegionID) {
 	if regionID == 0 {
 		return
 	}
-	go c.derpWriteChanForRegion(regionID, key.NodePublic{})
+	go c.derpWriteChanForRegion(regionID, key.NodePublic{}, false)
 }
 
-// derpWriteQueueDepth is the depth of the in-process write queue to a single
+// derpWriteQueueDepth is the depth of the in-process data write queue to a single
 // DERP region. DERP connections are TCP, and so the actual write queue depth is
 // substantially larger than this suggests - often scaling into megabytes
 // depending on dynamic TCP parameters and platform TCP tuning. This queue is
@@ -328,15 +341,27 @@ func (c *Conn) goDerpConnect(regionID tailcfg.DERPRegionID) {
 // operations on those.
 const derpWriteQueueDepth = 32
 
+// derpDiscoQueueDepth is the depth of the write queue for discovery messages to
+// a single DERP region. They queue apart from data packets, so that neither
+// kind pushes the other out. A host that changes address announces it to every
+// active peer at once, so the queue holds one announcement for each of 256
+// peers. Its buffer takes about 24 KiB for each region connection.
+const derpDiscoQueueDepth = 256
+
 // derpWriteChanForRegion returns a channel to which to send DERP packet write
-// requests. It creates a new DERP connection to regionID if necessary.
+// requests, the one for discovery messages if isDisco. It creates a new DERP
+// connection to regionID if necessary.
 //
 // If peer is non-zero, it can be used to find an active reverse path, without
 // using regionID.
 //
 // It returns nil if the network is down, the Conn is closed, or the regionID is
 // not known.
-func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.NodePublic) chan derpWriteRequest {
+//
+//nolint:funlen // upstream's function, past the limit on its own
+func (c *Conn) derpWriteChanForRegion(
+	regionID tailcfg.DERPRegionID, peer key.NodePublic, isDisco bool,
+) chan derpWriteRequest {
 	if c.networkDown() {
 		return nil
 	}
@@ -362,7 +387,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	if ok {
 		*ad.lastWrite = time.Now()
 		c.setPeerLastDerpLocked(peer, regionID, regionID)
-		return ad.writeCh
+		return ad.queue(isDisco)
 	}
 
 	// If we don't have an open connection to the peer's home DERP
@@ -376,7 +401,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 			if ad, ok := c.activeDerp[r.regionID]; ok && ad.c == r.dc {
 				c.setPeerLastDerpLocked(peer, r.regionID, regionID)
 				*ad.lastWrite = time.Now()
-				return ad.writeCh
+				return ad.queue(isDisco)
 			}
 		}
 	}
@@ -432,6 +457,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 
 	ad.c = dc
 	ad.writeCh = ch
+	ad.discoCh = make(chan derpWriteRequest, derpDiscoQueueDepth)
 	ad.cancel = cancel
 	ad.lastWrite = new(time.Time)
 	*ad.lastWrite = time.Now()
@@ -464,7 +490,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 	}
 
 	go c.runDerpReader(ctx, regionID, dc, wg, startGate)
-	go c.runDerpWriter(ctx, dc, ch, wg, startGate)
+	go c.runDerpWriter(ctx, ad, wg, startGate)
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -474,7 +500,7 @@ func (c *Conn) derpWriteChanForRegion(regionID tailcfg.DERPRegionID, peer key.No
 		}
 	}()
 
-	return ad.writeCh
+	return ad.queue(isDisco)
 }
 
 // setPeerLastDerpLocked notes that peer is now being written to via
@@ -681,9 +707,12 @@ type derpWriteRequest struct {
 	isDisco bool
 }
 
-// runDerpWriter runs in a goroutine for the life of a DERP
-// connection, handling received packets.
-func (c *Conn) runDerpWriter(ctx context.Context, dc *derphttp.Client, ch <-chan derpWriteRequest, wg *syncs.WaitGroupChan, startGate <-chan struct{}) {
+// runDerpWriter runs in a goroutine for the life of a DERP connection, writing
+// the data packets and the discovery messages queued for its region. When both
+// wait, select picks between them at random, so neither starves the other.
+func (c *Conn) runDerpWriter(
+	ctx context.Context, region activeDerp, wg *syncs.WaitGroupChan, startGate <-chan struct{},
+) {
 	defer wg.Decr()
 	select {
 	case <-startGate:
@@ -692,21 +721,26 @@ func (c *Conn) runDerpWriter(ctx context.Context, dc *derphttp.Client, ch <-chan
 	}
 
 	for {
+		var wr derpWriteRequest //nolint:varnamelen // upstream's name, used below
 		select {
 		case <-ctx.Done():
 			return
-		case wr := <-ch:
-			err := dc.Send(wr.pubKey, wr.b)
-			if err != nil {
-				c.logf("magicsock: derp.Send(%v): %v", wr.addr, err)
-				metricSendDERPError.Add(1)
-				if !wr.isDisco {
-					c.metrics.outboundPacketsDroppedErrors.Add(1)
-				}
-			} else if !wr.isDisco {
-				c.metrics.outboundPacketsDERPTotal.Add(1)
-				c.metrics.outboundBytesDERPTotal.Add(int64(len(wr.b)))
+		case wr = <-region.writeCh:
+		case wr = <-region.discoCh:
+		}
+		// derphttp.Client.Send makes its own context, so there is none to pass.
+		// contextcheck reports that in the linux lint run and not in the android
+		// one, where a directive naming it alone counts as unused.
+		err := region.c.Send(wr.pubKey, wr.b) //nolint:contextcheck,nolintlint // no context to pass
+		if err != nil {
+			c.logf("magicsock: derp.Send(%v): %v", wr.addr, err)
+			metricSendDERPError.Add(1)
+			if !wr.isDisco {
+				c.metrics.outboundPacketsDroppedErrors.Add(1)
 			}
+		} else if !wr.isDisco {
+			c.metrics.outboundPacketsDERPTotal.Add(1)
+			c.metrics.outboundBytesDERPTotal.Add(int64(len(wr.b)))
 		}
 	}
 }
