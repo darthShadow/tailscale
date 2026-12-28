@@ -7,12 +7,15 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"maps"
 	"net"
+	"net/netip"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	wgconn "github.com/tailscale/wireguard-go/conn"
+	"tailscale.com/derp/derphttp"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/health"
 	"tailscale.com/ipn/ipnstate"
@@ -78,6 +81,137 @@ func signalingDERPMap() *tailcfg.DERPMap {
 			{Name: "test", RegionID: 1, HostName: "signal.invalid", IPv4: "none", IPv6: "none"},
 		}},
 	}}
+}
+
+func captureDERPDataWrites(c *Conn) chan derpWriteRequest {
+	c.derpMap = signalingDERPMap()
+	c.derpMapAtomic.Store(c.derpMap)
+	ch := make(chan derpWriteRequest, 32)
+	region := func() *tailcfg.DERPRegion { return c.derpMap.Regions[1] }
+	dc := derphttp.NewRegionClient(c.privateKey, c.logf, c.netMon, region)
+	c.activeDerp = map[tailcfg.DERPRegionID]activeDerp{
+		1: {c: dc, cancel: func() {}, writeCh: ch, lastWrite: new(time.Time)},
+	}
+	close(c.derpStarted)
+	return ch
+}
+
+func TestRelayedDataAllowedPerPeer(t *testing.T) {
+	denied, allowed := key.NewNode().Public(), key.NewNode().Public()
+	for _, usePolicy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("policy=%t", usePolicy), func(t *testing.T) {
+			var calls int
+			allowDenied := false
+			opts := Options{}
+			if usePolicy {
+				opts.RelayedDataAllowed = func(peer key.NodePublic) bool {
+					calls++
+					return peer != denied || allowDenied
+				}
+			}
+			c := newPacketListenerTestConn(t, opts)
+			ch := captureDERPDataWrites(c)
+			derpAddr := netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)
+			for _, peer := range []key.NodePublic{denied, allowed} {
+				for _, isDisco := range []bool{false, true} {
+					want := !usePolicy || peer != denied || isDisco
+					sent, err := c.sendAddr(derpAddr, peer, []byte("packet"), isDisco, false)
+					if sent != want || err != nil {
+						t.Fatalf("peer=%v disco=%t: sent=%t err=%v, want %t", peer, isDisco, sent, err, want)
+					}
+					select {
+					case wr := <-ch:
+						if !want || wr.pubKey != peer || wr.isDisco != isDisco {
+							t.Fatalf("unexpected DERP write: %+v", wr)
+						}
+					default:
+						if want {
+							t.Fatal("DERP write missing")
+						}
+					}
+				}
+			}
+			direct := netip.MustParseAddrPort("127.0.0.1:1234")
+			if sent, err := c.sendAddr(direct, denied, []byte("direct"), false, false); !sent || err != nil {
+				t.Fatalf("direct copy: sent=%t err=%v", sent, err)
+			}
+			if !usePolicy {
+				if got := c.DERPDataSuppressed(); got != 0 {
+					t.Fatalf("default suppressed = %d, want 0", got)
+				}
+				return
+			}
+			if calls != 2 {
+				t.Fatalf("policy calls = %d, want 2", calls)
+			}
+			if got := c.DERPDataSuppressed(); got != 1 {
+				t.Fatalf("suppressed = %d, want 1", got)
+			}
+			allowDenied = true
+			if sent, err := c.sendAddr(derpAddr, denied, nil, false, false); !sent || err != nil {
+				t.Fatalf("changed policy: sent=%t err=%v", sent, err)
+			}
+			if calls != 3 {
+				t.Fatalf("policy calls after change = %d, want 3", calls)
+			}
+		})
+	}
+}
+
+func TestRelayedDataSentPerPeer(t *testing.T) {
+	denied, allowed := key.NewNode().Public(), key.NewNode().Public()
+	for _, withCallback := range []bool{true, false} {
+		t.Run(fmt.Sprintf("callback=%t", withCallback), func(t *testing.T) {
+			calls := map[key.NodePublic]int{}
+			opts := Options{
+				RelayedDataAllowed: func(peer key.NodePublic) bool { return peer != denied },
+			}
+			if withCallback {
+				opts.RelayedDataSent = func(peer key.NodePublic) {
+					calls[peer]++
+				}
+			}
+			c := newPacketListenerTestConn(t, opts)
+			ch := captureDERPDataWrites(c)
+			derpAddr := netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 1)
+			for _, peer := range []key.NodePublic{denied, allowed} {
+				for _, isDisco := range []bool{false, true} {
+					want := peer != denied || isDisco
+					sent, err := c.sendAddr(derpAddr, peer, []byte("packet"), isDisco, false)
+					if sent != want || err != nil {
+						t.Fatalf("peer=%v disco=%t: sent=%t err=%v, want %t", peer, isDisco, sent, err, want)
+					}
+					select {
+					case wr := <-ch:
+						if !want || wr.pubKey != peer || wr.isDisco != isDisco {
+							t.Fatalf("unexpected DERP write: %+v", wr)
+						}
+					default:
+						if want {
+							t.Fatal("DERP write missing")
+						}
+					}
+				}
+			}
+			// Region 2 is not in the DERP map, so it has no writer.
+			noWriter := netip.AddrPortFrom(tailcfg.DerpMagicIPAddr, 2)
+			if sent, err := c.sendAddr(noWriter, allowed, []byte("packet"), false, false); sent || err != nil {
+				t.Fatalf("region without writer: sent=%t err=%v, want false and nil", sent, err)
+			}
+			direct := netip.MustParseAddrPort("127.0.0.1:1234")
+			if sent, err := c.sendAddr(direct, allowed, []byte("direct"), false, false); !sent || err != nil {
+				t.Fatalf("direct copy: sent=%t err=%v", sent, err)
+			}
+
+			wantCalls := map[key.NodePublic]int{}
+			if withCallback {
+				wantCalls[allowed] = 1
+			}
+			if !maps.Equal(calls, wantCalls) {
+				t.Fatalf("callback calls = %v, want %v", calls, wantCalls)
+			}
+		})
+	}
 }
 
 func TestSignalingRegionDial(t *testing.T) {
