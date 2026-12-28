@@ -26,6 +26,7 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/nettype"
+	"tailscale.com/types/views"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/usermetric"
 )
@@ -290,6 +291,47 @@ func TestCapEndpointsKeepsExplicitConfFirst(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("endpoint %d = %v, want %v", i, got[i].Addr, want[i].Addr)
 		}
+	}
+}
+
+func TestStaticEndpointsDuringEndpointRefresh(t *testing.T) {
+	c := newTestConn(t)
+	first := netip.MustParseAddrPort("198.51.100.4:51820")
+	second := netip.MustParseAddrPort("203.0.113.7:50000")
+	sets := []views.Slice[netip.AddrPort]{
+		views.SliceOf([]netip.AddrPort{first}),
+		views.SliceOf([]netip.AddrPort{first, second}),
+	}
+	const rounds = 200
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range rounds {
+			eps, err := c.determineEndpoints(context.Background())
+			if err != nil {
+				t.Errorf("determineEndpoints: %v", err)
+				return
+			}
+			for _, ep := range eps {
+				if ep.Type == tailcfg.EndpointExplicitConf && ep.Addr != first && ep.Addr != second {
+					t.Errorf("unexpected explicit endpoint %v", ep.Addr)
+					return
+				}
+			}
+		}
+	}()
+	// Keep replacing the set until the refresh loop ends, and at least rounds
+	// times: a writer that finishes first leaves every later read ordered
+	// after it by the connection lock, and the race goes unseen.
+	for i := 0; ; i++ {
+		select {
+		case <-done:
+			if i >= rounds {
+				return
+			}
+		default:
+		}
+		c.SetStaticEndpoints(sets[i%2])
 	}
 }
 

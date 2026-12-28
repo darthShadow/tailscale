@@ -3444,7 +3444,7 @@ func (de *endpoint) populatePeerStatus(ps *ipnstate.PeerStatus) {
 // NetworkMap, or when magicsock is transitioning from running to
 // stopped state (via SetPrivateKey(zero))
 func (de *endpoint) stopAndReset() {
-	atomic.AddInt64(&de.numStopAndResetAtomic, 1)
+	atomic.AddInt64(&de.numStopAndResetAtomic, 1) // +checklocksignore: every access to this field is atomic
 	de.mu.Lock()
 	defer de.mu.Unlock()
 
@@ -3496,7 +3496,7 @@ func (de *endpoint) invalidateDiscoPathLocked() {
 }
 
 func (de *endpoint) numStopAndReset() int64 {
-	return atomic.LoadInt64(&de.numStopAndResetAtomic)
+	return atomic.LoadInt64(&de.numStopAndResetAtomic) // +checklocksignore: every access to this field is atomic
 }
 
 // setDERPHome sets the provided regionID as home for de. Calls to setDERPHome

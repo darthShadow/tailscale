@@ -98,8 +98,16 @@ type Report struct {
 	OSHasIPv6   bool      // could bind a socket to ::1
 	ICMPv4      bool      // an ICMPv4 round trip completed
 
+	// IPv4SendAttempted is whether the check handed an IPv4 STUN probe to
+	// SendPacket. IPv4CanSend is false both when that send failed and when no
+	// probe was sent at all, for instance when every DERP node has STUN
+	// disabled; this tells the two apart.
+	IPv4SendAttempted bool
+
 	// MappingVariesByDestIP is whether STUN results depend which
-	// STUN server you're talking to (on IPv4).
+	// STUN server you're talking to (on IPv4). It is true once two
+	// replies differ. Otherwise it is false once equal replies came from
+	// two destination IP addresses, and unset until then.
 	MappingVariesByDestIP opt.Bool
 
 	// UPnP is whether UPnP appears present on the LAN.
@@ -618,11 +626,12 @@ type reportState struct {
 	stopProbeCh chan struct{}
 	waitPortMap sync.WaitGroup
 
-	mu       syncs.Mutex
-	report   *Report                            // to be returned by GetReport
-	inFlight map[stun.TxID]func(netip.AddrPort) // called without c.mu held
-	gotEP4   netip.AddrPort
-	timers   []*time.Timer
+	mu        syncs.Mutex
+	report    *Report                            // to be returned by GetReport
+	inFlight  map[stun.TxID]func(netip.AddrPort) // called without c.mu held
+	gotEP4    netip.AddrPort
+	gotEP4Dst netip.Addr // destination IP of the probe whose reply set gotEP4
+	timers    []*time.Timer
 }
 
 func (rs *reportState) anyUDP() bool {
@@ -658,11 +667,10 @@ func (rs *reportState) probeWouldHelp(probe probe, node *tailcfg.DERPNode) bool 
 		return true
 	}
 
-	// For IPv4, we need at least two IPv4 results overall to
-	// determine whether we're behind a NAT that shows us as
-	// different source IPs and/or ports depending on who we're
-	// talking to. If we don't yet have two results yet
-	// (MappingVariesByDestIP is blank), then another IPv4 probe
+	// For IPv4, while we haven't yet determined whether we're
+	// behind a NAT that shows us as different source IPs and/or
+	// ports depending on who we're talking to
+	// (MappingVariesByDestIP is blank), another IPv4 probe
 	// would be good.
 	if probe.proto == probeIPv4 && rs.report.MappingVariesByDestIP == "" {
 		return true
@@ -682,8 +690,11 @@ func (rs *reportState) stopTimers() {
 
 // addNodeLatency updates rs to note that node's latency is d. If ipp
 // is non-zero (for all but HTTPS replies), it's recorded as our UDP
-// IP:port.
-func (rs *reportState) addNodeLatency(node *tailcfg.DERPNode, ipp netip.AddrPort, d time.Duration) {
+// IP:port, and dst is the IP address the answered probe was sent to.
+func (rs *reportState) addNodeLatency(
+	node *tailcfg.DERPNode, ipp netip.AddrPort, dst netip.Addr,
+	d time.Duration, //nolint:varnamelen // upstream's name, which its retained lines below use
+) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	ret := rs.report
@@ -723,11 +734,14 @@ func (rs *reportState) addNodeLatency(node *tailcfg.DERPNode, ipp netip.AddrPort
 		mak.Set(&ret.GlobalV4Counters, ipp, ret.GlobalV4Counters[ipp]+1)
 		if !rs.gotEP4.IsValid() {
 			rs.gotEP4 = ipp
+			rs.gotEP4Dst = dst
 			ret.GlobalV4 = ipp
 		} else {
 			if rs.gotEP4 != ipp {
 				ret.MappingVariesByDestIP.Set(true)
-			} else if ret.MappingVariesByDestIP == "" {
+			} else if ret.MappingVariesByDestIP == "" && dst != rs.gotEP4Dst {
+				// A retransmit answered by the same destination says
+				// nothing about another one.
 				ret.MappingVariesByDestIP.Set(false)
 			}
 		}
@@ -1101,7 +1115,10 @@ func (c *Client) runHTTPOnlyChecks(ctx context.Context, last *Report, rs *report
 		rg := regions[0]
 		if len(rg.Nodes) > 0 {
 			node := rg.Nodes[0]
-			rs.addNodeLatency(node, netip.AddrPort{}, 999*time.Millisecond)
+			rs.addNodeLatency(
+				node, netip.AddrPort{}, netip.Addr{},
+				999*time.Millisecond, //nolint:mnd // upstream's stand-in latency
+			)
 			return nil
 		}
 	}
@@ -1137,7 +1154,7 @@ func (c *Client) runHTTPOnlyChecks(ctx context.Context, last *Report, rs *report
 				return
 			}
 			d := c.timeNow().Sub(t0)
-			rs.addNodeLatency(node, netip.AddrPort{}, d)
+			rs.addNodeLatency(node, netip.AddrPort{}, netip.Addr{}, d)
 		})
 	}
 	wg.Wait()
@@ -1628,7 +1645,7 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 
 	rs.mu.Lock()
 	rs.inFlight[txID] = func(ipp netip.AddrPort) {
-		rs.addNodeLatency(node, ipp, time.Since(sent))
+		rs.addNodeLatency(node, ipp, addr.Addr(), time.Since(sent))
 		cancelSet() // abort other nodes in this set
 	}
 	rs.mu.Unlock()
@@ -1644,6 +1661,9 @@ func (rs *reportState) runProbe(ctx context.Context, dm *tailcfg.DERPMap, probe 
 	switch probe.proto {
 	case probeIPv4:
 		metricSTUNSend4.Add(1)
+		rs.mu.Lock()
+		rs.report.IPv4SendAttempted = true
+		rs.mu.Unlock()
 	case probeIPv6:
 		metricSTUNSend6.Add(1)
 	default:

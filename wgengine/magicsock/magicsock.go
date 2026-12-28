@@ -249,6 +249,9 @@ type Conn struct {
 	// noV4Send is whether IPv4 UDP is known to be unable to transmit
 	// at all. This could happen if the socket is in an invalid state
 	// (as can happen on darwin after a network link status change).
+	// It is set only when the last netcheck sent an IPv4 probe and the
+	// send failed; a netcheck that sent none (every DERP node has STUN
+	// disabled) says nothing about the socket.
 	noV4Send atomic.Bool
 
 	// networkUp is whether the network is up (some interface is up
@@ -436,6 +439,7 @@ type Conn struct {
 	// advertise amongst its wireguard endpoints. It is user's
 	// responsibility to ensure that traffic from these endpoints is routed
 	// to the node.
+	// +checklocks:mu
 	staticEndpoints views.Slice[netip.AddrPort]
 
 	// metrics contains the metrics for the magicsock instance.
@@ -1292,7 +1296,7 @@ func (c *Conn) updateNetInfo(ctx context.Context) (*netcheck.Report, error) {
 	c.lastNetCheckReport.Store(report)
 	c.noV4.Store(!report.IPv4)
 	c.noV6.Store(!report.IPv6)
-	c.noV4Send.Store(!report.IPv4CanSend)
+	c.noV4Send.Store(report.IPv4SendAttempted && !report.IPv4CanSend)
 
 	ni := &tailcfg.NetInfo{
 		DERPLatency:           map[string]float64{},
@@ -1605,20 +1609,10 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// If we're on a cloud instance, we might have a public IPv4 or IPv6
 	// address that we can be reached at. Find those, if they exist, and
 	// add them.
-	if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
-		var port4, port6 uint16
-		if addr := c.pconn4.LocalAddr(); addr != nil {
-			port4 = uint16(addr.Port)
-		}
-		if addr := c.pconn6.LocalAddr(); addr != nil {
-			port6 = uint16(addr.Port)
-		}
-
-		for _, addr := range addrs {
-			if addr.Is4() && port4 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port4), tailcfg.EndpointLocal)
-			} else if addr.Is6() && port6 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port6), tailcfg.EndpointLocal)
+	if c.cloudInfo != nil { // nil only where a test unsets it
+		if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
+			for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
+				addAddr(ap, tailcfg.EndpointLocal)
 			}
 		}
 	}
@@ -1641,11 +1635,28 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		eps = c.endpointTracker.update(time.Now(), eps)
 	}
 
-	for _, ep := range c.staticEndpoints.All() {
+	// SetStaticEndpoints replaces c.staticEndpoints under c.mu while this
+	// function runs unlocked, so read it once under the lock and range over
+	// that copy.
+	c.mu.Lock()
+	staticEndpoints := c.staticEndpoints
+	c.mu.Unlock()
+	for _, ep := range staticEndpoints.All() {
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
-	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
+	localAddr4 := c.pconn4.LocalAddr()
+	localAddr6 := c.pconn6.LocalAddr()
+	v4Unspec := localAddr4 != nil && localAddr4.IP.IsUnspecified()
+	v6Unspec := localAddr6 != nil && localAddr6.IP.IsUnspecified()
+	var port4, port6 uint16
+	if v4Unspec {
+		port4 = c.pconn4.Port()
+	}
+	if v6Unspec {
+		port6 = c.pconn6.Port()
+	}
+	if v4Unspec || v6Unspec {
 		ips, loopback, err := netmon.LocalAddresses()
 		if err != nil {
 			return nil, err
@@ -1658,13 +1669,14 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			// offline, for example.
 			ips = loopback
 		}
-		for _, ip := range ips {
-			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+		for _, ap := range localEndpointAddrPorts(ips, port4, port6) {
+			addAddr(ap, tailcfg.EndpointLocal)
 		}
-	} else {
+	}
+	if !v4Unspec && localAddr4 != nil && c.pconn4.Port() != 0 {
 		// Our local endpoint is bound to a particular address.
 		// Do not offer addresses on other local interfaces.
-		addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+		addAddr(ipp(localAddr4.String()), tailcfg.EndpointLocal)
 	}
 
 	// Note: the endpoints are intentionally returned in priority order,
@@ -1681,6 +1693,24 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// Despite this sorting, though, clients since 0.100 haven't relied
 	// on the sorting order for any decisions.
 	return eps, nil
+}
+
+// localEndpointAddrPorts pairs each IPv4 address in ips with port4 and each
+// IPv6 address with port6. Addresses are unmapped before classifying their
+// family, and addresses whose family port is zero are omitted.
+func localEndpointAddrPorts(ips []netip.Addr, port4, port6 uint16) []netip.AddrPort {
+	aps := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		switch {
+		case ip.Is4() && port4 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port4))
+		case ip.Is6() && port6 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port6))
+		default: // no socket of this family
+		}
+	}
+	return aps
 }
 
 // endpointSetsEqual reports whether x and y represent the same set of
@@ -4921,10 +4951,12 @@ func (c *Conn) AddNetcheckReportForTest(dm *tailcfg.DERPMap, report *netcheck.Re
 	rep := report.Clone() // netchecker mutates the report, so create a copy
 	c.netChecker.AddReportHistoryForTest(dm, rep, now)
 	for {
-		if cur := c.lastNetCheckReport.Load(); cur == nil || rep.Now.After(cur.Now) {
-			if c.lastNetCheckReport.CompareAndSwap(cur, rep) {
-				break
-			}
+		cur := c.lastNetCheckReport.Load()
+		if cur != nil && !rep.Now.After(cur.Now) {
+			return
+		}
+		if c.lastNetCheckReport.CompareAndSwap(cur, rep) {
+			return
 		}
 	}
 }
