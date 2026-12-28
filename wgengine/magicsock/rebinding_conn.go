@@ -44,6 +44,10 @@ type RebindingUDPConn struct {
 	// Neither is expected to be less than one member, sockets are bound on creation.
 	groupAtomic atomic.Pointer[socketGroup]
 
+	// rcvBuf is the smallest receive buffer the kernel reports for the bound
+	// sockets, read as each group is set; 0 when unknown or unbound.
+	rcvBuf atomic.Int64
+
 	mu    syncs.Mutex // held while changing group (and groupAtomic)
 	group socketGroup
 	port  uint16
@@ -58,6 +62,15 @@ type RebindingUDPConn struct {
 //
 // If less than n conns are provided, ps is padded out with [blockForeverConn]s.
 func (c *RebindingUDPConn) setConnLocked(ps []nettype.PacketConn, n int, network string, knobs *controlknobs.Knobs) {
+	// Read before the upgrade below, which can hide the socket.
+	rcvBuf := 0
+	for _, p := range ps {
+		size := grantedReceiveBuffer(p)
+		if size > 0 && (rcvBuf == 0 || size < rcvBuf) {
+			rcvBuf = size
+		}
+	}
+	c.rcvBuf.Store(int64(rcvBuf))
 	if hasUDPTransport {
 		for i := range ps {
 			ps[i] = batching.TryUpgradeToConn(ps[i], network, "magicsock_udp_rxq_overflows", knobs)
@@ -209,6 +222,7 @@ func (c *RebindingUDPConn) Close() error {
 
 func (c *RebindingUDPConn) closeLocked() error {
 	c.port = 0
+	c.rcvBuf.Store(0)
 	var errs []error
 	for sock, pconn := range c.group.conns {
 		if err := pconn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {

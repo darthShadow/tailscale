@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tailscale/wireguard-go/conn"
@@ -156,10 +157,12 @@ type metrics struct {
 
 // A Conn routes UDP packets and actively manages a list of its endpoints.
 type Conn struct {
-	relayedDataAllowed func(peer key.NodePublic) bool
-	derpDataSuppressed atomic.Int64
-	relayedDataSent    func(peer key.NodePublic)
-	signalingRegions   map[int]SignalingRegion
+	relayedDataAllowed      func(peer key.NodePublic) bool
+	derpDataSuppressed      atomic.Int64
+	relayedDataSent         func(peer key.NodePublic)
+	quicDontFragment        func(string, string, syscall.RawConn) error
+	signalingRegions        map[int]SignalingRegion
+	maxCallMeMaybeEndpoints int
 
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
@@ -475,10 +478,19 @@ type Options struct {
 	// Conn, and it must be safe for concurrent calls.
 	RelayedDataSent func(peer key.NodePublic)
 
+	// QUICDontFragment sets DF before each UDP socket is exposed, including
+	// rebinds. It must return an error if fragmentation cannot be disabled.
+	// A nil callback preserves upstream socket creation.
+	QUICDontFragment func(network, address string, raw syscall.RawConn) error
+
 	// SignalingRegions supplies optional DERP stream dials by region ID.
 	// Each region still needs a DERP map node to supply the dial URL.
 	// Configure the map before NewConn and do not mutate it afterward.
 	SignalingRegions map[int]SignalingRegion
+
+	// MaxCallMeMaybeEndpoints caps advertised endpoints when positive.
+	// Zero preserves upstream's uncapped endpoint order.
+	MaxCallMeMaybeEndpoints int
 
 	// EventBus, if non-nil, is used for event publication and subscription by
 	// each Conn created from these Options. It must not be nil outside of
@@ -681,7 +693,9 @@ func NewConn(opts Options) (*Conn, error) {
 	c := newConn(opts.logf())
 	c.relayedDataAllowed = opts.RelayedDataAllowed
 	c.relayedDataSent = opts.RelayedDataSent
+	c.quicDontFragment = opts.QUICDontFragment
 	c.signalingRegions = opts.SignalingRegions
+	c.maxCallMeMaybeEndpoints = opts.MaxCallMeMaybeEndpoints
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1527,6 +1541,21 @@ func (c *Conn) LocalPort() uint16 {
 	}
 	laddr := c.pconn4.LocalAddr()
 	return uint16(laddr.Port)
+}
+
+// LocalPort6 returns the current IPv6 listener's port number, or zero when there is none.
+func (c *Conn) LocalPort6() uint16 { return c.pconn6.Port() }
+
+// ReceiveBufferBytes returns the receive buffer the kernel reported for the
+// IPv4 sockets when they were last bound, the smallest of them, or with none
+// that of the IPv6 sockets. Linux reports twice the size it makes usable for
+// data. It is 0 when unknown: with no socket bound, or on a platform that is not
+// Unix. It does not wait for a rebind in progress, during which it can be 0.
+func (c *Conn) ReceiveBufferBytes() int {
+	if n := c.pconn4.rcvBuf.Load(); n > 0 {
+		return int(n)
+	}
+	return int(c.pconn6.rcvBuf.Load())
 }
 
 var errNetworkDown = errors.New("magicsock: network down")
@@ -2820,8 +2849,12 @@ func (c *Conn) enqueueCallMeMaybe(derpAddr netip.AddrPort, de *endpoint) {
 		return
 	}
 
-	eps := make([]netip.AddrPort, 0, len(c.lastEndpoints))
-	for _, ep := range c.lastEndpoints {
+	endpoints := c.lastEndpoints
+	if c.maxCallMeMaybeEndpoints > 0 {
+		endpoints = CapEndpoints(endpoints, c.maxCallMeMaybeEndpoints)
+	}
+	eps := make([]netip.AddrPort, 0, len(endpoints))
+	for _, ep := range endpoints {
 		eps = append(eps, ep.Addr)
 	}
 	go de.c.sendDiscoMessage(epAddr{ap: derpAddr}, de.publicKey, epDisco.key(), &disco.CallMeMaybe{MyNumber: eps}, discoLog)
@@ -3932,6 +3965,9 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		ctx = sockstats.WithSockStats(ctx, sockstats.LabelMagicsockConnUDP6, c.logf)
 	}
 	if c.testOnlyPacketListener != nil {
+		if c.quicDontFragment != nil {
+			return nil, 0, errors.New("QUIC DF control requires the UDP listener")
+		}
 		addr := net.JoinHostPort("", fmt.Sprint(port))
 		pconn, err := nettype.MakePacketListenerWithNetIP(c.testOnlyPacketListener).ListenPacket(ctx, network, addr)
 		if err != nil {
@@ -3947,11 +3983,23 @@ func (c *Conn) listenGroup(network string, port uint16) (_ []nettype.PacketConn,
 		}
 		return []nettype.PacketConn{pconn}, port, nil
 	}
+	control := netns.Listener(c.logf, c.netMon).Control
+	if c.quicDontFragment != nil {
+		previous := control
+		control = func(network, address string, raw syscall.RawConn) error {
+			if previous != nil {
+				if err := previous(network, address, raw); err != nil {
+					return err
+				}
+			}
+			return c.quicDontFragment(network, address, raw)
+		}
+	}
 	pconns, boundPort, err := sockopts.BindUDPGroup(
 		ctx,
 		logger.WithPrefix(c.logf, "magicsock: "+network+": "),
 		c.udpSockets,
-		netns.Listener(c.logf, c.netMon).Control,
+		control,
 		network,
 		port,
 	)

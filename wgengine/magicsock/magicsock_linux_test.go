@@ -6,6 +6,7 @@ package magicsock
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -220,5 +221,41 @@ func TestBpfDiscardV4(t *testing.T) {
 				t.Errorf("expected accept=%v, got ret=%v", tt.accept, ret)
 			}
 		})
+	}
+}
+
+func TestReceiveBufferBytesIsTheBoundSocketsGrant(t *testing.T) {
+	c, _ := newTestConnAndRegistry(t)
+	granted := func() int {
+		least := 0
+		err := c.pconn4.controlEach(func(fd uintptr) error {
+			n, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RCVBUF)
+			if err != nil {
+				return fmt.Errorf("getsockopt(SO_RCVBUF): %w", err)
+			}
+			if least == 0 || n < least {
+				least = n
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return least
+	}
+	check := func(when string) {
+		t.Helper()
+		if got, want := c.ReceiveBufferBytes(), granted(); got != want || got == 0 {
+			t.Errorf("%s: ReceiveBufferBytes() = %d, want %d, the socket's own SO_RCVBUF", when, got, want)
+		}
+	}
+	check("after the bind")
+	c.Rebind()
+	check("after a rebind")
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ReceiveBufferBytes(); got != 0 {
+		t.Errorf("after Close: ReceiveBufferBytes() = %d, want 0", got)
 	}
 }
