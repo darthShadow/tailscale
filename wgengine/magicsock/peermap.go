@@ -234,6 +234,7 @@ func (m *peerMap) deleteEndpoint(ep *endpoint) {
 	if ep == nil {
 		return
 	}
+	ep.markRemoved()
 	ep.stopAndReset()
 
 	epDisco := ep.disco.Load()

@@ -163,6 +163,9 @@ type Conn struct {
 	quicDontFragment        func(string, string, syscall.RawConn) error
 	signalingRegions        map[int]SignalingRegion
 	maxCallMeMaybeEndpoints int
+	directPathRecovery      bool
+	directPathFunc          func(peer key.NodePublic, p DirectPath)
+	directPathProgress      func(peer key.NodePublic, sentAfter time.Time) (sentAt, recvAt time.Time, ok bool)
 
 	// This block mirrors the contents and field order of the Options
 	// struct. Initialized once at construction, then constant.
@@ -463,6 +466,24 @@ func (c *Conn) dlogf(format string, a ...any) {
 	}
 }
 
+// DirectPath is the direct path magicsock publishes for a peer.
+type DirectPath struct {
+	Addr       netip.AddrPort  // the trusted direct address; the zero value means none
+	Disco      key.DiscoPublic // the disco key Addr was validated under
+	ValidUntil mono.Time       // Addr counts as direct only before this instant
+	Hold       bool            // never set; kept so the struct's fields do not change
+	Changed    bool            // a direct pong brought fresh trust or switched Addr
+
+	// Latency is the round-trip time of the last reply that validated Addr, as
+	// measured by this side. It is zero whenever Addr is, and on a value that
+	// FromProgress marks.
+	Latency time.Duration
+
+	// FromProgress marks a value that extends a trusted Addr on a pair from
+	// Options.DirectPathProgress rather than on a pong.
+	FromProgress bool
+}
+
 // Options contains options for Listen.
 type Options struct {
 	// RelayedDataAllowed, when set, decides each non-disco DERP send by peer.
@@ -491,6 +512,124 @@ type Options struct {
 	// MaxCallMeMaybeEndpoints caps advertised endpoints when positive.
 	// Zero preserves upstream's uncapped endpoint order.
 	MaxCallMeMaybeEndpoints int
+
+	// DirectPathRecovery enables prompt recovery of a direct path. A direct best
+	// address stays trusted for 2.5 s after its last accepted direct pong, or
+	// after the receipt time of the last pair accepted from DirectPathProgress,
+	// whatever the path's round-trip time; silence for that long ends the trust.
+	// Only a direct pong opens a window. A direct pong or an accepted pair renews
+	// an open one: received data by itself does not. A reply to a
+	// heartbeat or CLI ping that arrives 5 s or more, and less than 15 s, after
+	// the ping also renews a live path but never runs a callback; a late reply to
+	// any other ping does not renew the path, and a reply 15 s or more after its
+	// ping is not a reply at all.
+	// A new peer endpoint is pinged without ending the trust in the path in use,
+	// and while a direct path in use is trusted and not silent another address
+	// takes over only if it is better. The direct path of a peer the package probes
+	// is silent once neither a pong nor an accepted pair has answered on it for its
+	// probe cadence plus 250 ms. Another direct address that answers a ping sent
+	// from then on takes over even if it is not better, unless the path has
+	// answered meanwhile; the cadence is the one that held when that ping left.
+	// With DirectPathProgress set, one that is not better takes over from a still
+	// trusted path only once a call made since the path went silent has returned
+	// without a pair that ends the silence: the best such reply that arrives before
+	// then is kept, and the switch, if still due, follows the return. While no such
+	// call returns, the kept reply switches nothing, and a path that stays
+	// unanswered ends with its window. A better address takes over at once.
+	//
+	// The package probes each peer itself, on one timer per peer, for as long as
+	// the peer stays in the network map, so the caller needs no probe of its own.
+	// Each delay varies by up to a fifth either way. A peer has recent data if a
+	// packet was sent to it in the last 5 s. A trusted path is pinged every 250 ms
+	// with recent data and every 500 ms without. Once it has been silent for that
+	// cadence plus 250 ms, it is pinged every 150 ms. With no trusted direct path,
+	// all candidate addresses are pinged, every 500 ms with recent data and
+	// otherwise at delays that double from 500 ms to 5 s. The peer is asked to
+	// call back with the first of those pings, and again with the first one 5 s or
+	// more after it was last asked. A backed-off delay returns to 500 ms when a
+	// full network map update brings a new endpoint or disco key, on a rebind, on
+	// a CallMeMaybe or a new disco ping from the peer, and when heartbeats are
+	// enabled again. A trusted UDP peer relay path keeps being pinged while no
+	// direct path is trusted.
+	//
+	// The pings that say the peer may be reachable are those that arrive from it
+	// directly over UDP, not over a relay, and CallMeMaybe. For a peer it probes:
+	// a new disco ping from an address it did not know gets that address and a
+	// direct one in use pinged at once; one from a known address gets a ping back
+	// at once only while there is no trusted direct path, or a silent one. Those
+	// pings back are at most one per address every 500 ms, a spacing that starts
+	// over for an address after a rebind, after a failed data send to it, or once
+	// it is removed and learned again. A CallMeMaybe pings every address of the peer
+	// at once, with no such spacing.
+	//
+	// When the window ends, the package publishes the clear and, for a peer it
+	// probes, pings all the candidates at once. For such a peer with recent data
+	// it also asks for new endpoints of its own.
+	//
+	// A peer whose heartbeats the control plane has disabled, an expired peer and
+	// a WireGuard-only peer have no probe timer, so a direct path to a peer with
+	// heartbeats disabled lapses unless something else pings it. While the Conn
+	// has no private key no peer has one; once it has a key, the peers that may
+	// be probed are probed again with no further event. False preserves upstream
+	// path discovery.
+	DirectPathRecovery bool
+
+	// DirectPathProgress, if non-nil, reports the caller's newest proof that
+	// data it sent to a peer on the direct path was acknowledged, for example by
+	// a transport that runs over the Conn: sentAt is when this end sent an
+	// acknowledged packet and recvAt is when its acknowledgment arrived. ok is
+	// false when there is none sent after sentAfter; a zero sentAfter means no
+	// floor. Both times must carry the monotonic clock reading that time.Now
+	// attaches, or they are refused.
+	//
+	// It is used only under DirectPathRecovery, for a peer the package probes, and
+	// only while its trusted direct path has had no pong for the probe cadence
+	// plus 250 ms: once per probe tick, and at each of these events: a direct
+	// disco ping from an address the package did not know, or from a known one
+	// while the path is silent; a CallMeMaybe; a network map update with a new
+	// endpoint; and heartbeats enabled again. The calls that events start do not
+	// overlap for a peer: events that arrive during one are followed by one more
+	// call, under the same condition. From a silent path that is still trusted, an
+	// address that is not better takes over only after a call made since the path
+	// went silent has returned; a better one takes over at once.
+	//
+	// An accepted pair extends the trust to 2.5 s after recvAt. It never opens a
+	// window, changes the address or restores an untrusted path. A pair is
+	// accepted only if its packet was sent less than 15 s ago, after the address
+	// took its current tenure, after the current recovery episode began, and after
+	// the last packet to or from the peer that used another route.
+	//
+	// The caller must report only what the peer could not have produced without
+	// receiving the packet, such as an authenticated acknowledgment.
+	//
+	// It runs on the peer's probe timer, or on its own goroutine after such an
+	// event, with none of the Conn's locks held. It must not block for long and
+	// must be safe for concurrent calls. A call can outlast the peer's removal or
+	// Close; its pair is then refused.
+	DirectPathProgress func(peer key.NodePublic, sentAfter time.Time) (sentAt, recvAt time.Time, ok bool)
+
+	// DirectPathFunc, if non-nil, runs once at the end of each change to a peer's
+	// published direct path, with the endpoint's final state: each trusted direct
+	// pong for the best address (first validation, a switch, and each refresh),
+	// each pair accepted from DirectPathProgress and each clear (a disco key
+	// change, clearBestAddrLocked, rebind, relay takeover, the end of the silence
+	// window, or the peer's removal). A removed endpoint publishes nothing after
+	// its removal clear. DirectPath.Latency is the round-trip time of the pong
+	// behind a path, and zero on a clear and on an accepted pair.
+	// DirectPath.Hold is never set under DirectPathRecovery.
+	//
+	// Under DirectPathRecovery ValidUntil is the end of the silence window, 2.5 s
+	// after the pong or the accepted pair's receipt time. When the window ends the
+	// package publishes a clear, whether or not the peer has recent data; readers
+	// compare ValidUntil with mono.Now() and need not wait for it. Without
+	// DirectPathRecovery ValidUntil is the upstream 6.5 s trust bound and its
+	// expiry publishes nothing on its own; the next mutator publishes the clear.
+	//
+	// It runs synchronously while the peer's endpoint lock is held, and the Conn
+	// lock at some call sites, so it must be cheap, must not block, must not take
+	// a lock held while calling into this Conn, must not call into this Conn, and
+	// must be safe for concurrent calls.
+	DirectPathFunc func(peer key.NodePublic, p DirectPath)
 
 	// EventBus, if non-nil, is used for event publication and subscription by
 	// each Conn created from these Options. It must not be nil outside of
@@ -696,6 +835,9 @@ func NewConn(opts Options) (*Conn, error) {
 	c.quicDontFragment = opts.QUICDontFragment
 	c.signalingRegions = opts.SignalingRegions
 	c.maxCallMeMaybeEndpoints = opts.MaxCallMeMaybeEndpoints
+	c.directPathRecovery = opts.DirectPathRecovery
+	c.directPathFunc = opts.DirectPathFunc
+	c.directPathProgress = opts.DirectPathProgress
 	if !opts.ForceDiscoKey.IsZero() {
 		c.discoAtomic.Set(opts.ForceDiscoKey)
 	}
@@ -1003,9 +1145,36 @@ func (c *Conn) updateEndpoints(why string) {
 		return
 	}
 
+	c.setEndpointsAndNotify(endpoints)
+}
+
+func (c *Conn) setEndpointsAndNotify(endpoints []tailcfg.Endpoint) {
 	if c.setEndpoints(endpoints) {
 		c.logEndpointChange(endpoints)
 		c.epFunc(endpoints)
+		if c.directPathRecovery {
+			var peers []struct {
+				de       *endpoint
+				derpAddr netip.AddrPort
+			}
+			now := mono.Now()
+			c.mu.Lock()
+			c.peerMap.forEachEndpoint(func(de *endpoint) {
+				de.mu.Lock()
+				defer de.mu.Unlock()
+				if de.derpAddr.IsValid() && (de.dataActiveLocked(now) || de.recoveryEpisodeRetryLocked(now)) {
+					peers = append(peers, struct {
+						de       *endpoint
+						derpAddr netip.AddrPort
+					}{de, de.derpAddr})
+				}
+			})
+			c.mu.Unlock()
+			c.logf("magicsock: announcing new endpoints to %d active peers", len(peers))
+			for _, peer := range peers {
+				c.enqueueCallMeMaybe(peer.derpAddr, peer.de)
+			}
+		}
 	}
 }
 
@@ -2526,7 +2695,7 @@ func (c *Conn) handleDiscoMessage(msg []byte, src epAddr, shouldBeRelayHandshake
 		ep.mu.Lock()
 		relayCapable := ep.relayCapable
 		lastBest := ep.bestAddr
-		lastBestIsTrusted := mono.Now().Before(ep.trustBestAddrUntil)
+		lastBestIsTrusted := ep.bestAddrTrustedLocked(mono.Now())
 		ep.mu.Unlock()
 		if isVia && !relayCapable {
 			c.logf("magicsock: disco: ignoring %s from %v; %v is not known to be relay capable", msgType, sender.ShortString(), sender.ShortString())
@@ -2916,6 +3085,7 @@ func (c *Conn) SetPreferredPort(port uint16) {
 
 	if err := c.rebind(dropCurrentPort); err != nil {
 		c.logf("%v", err)
+		c.resetAfterFailedBind()
 		return
 	}
 	c.resetEndpointStates()
@@ -2968,6 +3138,14 @@ func (c *Conn) SetPrivateKey(privateKey key.NodePrivate) error {
 	if newKey.IsZero() {
 		c.peerMap.forEachEndpoint(func(ep *endpoint) {
 			ep.stopAndReset()
+		})
+	} else if oldKey.IsZero() {
+		// Without a key no peer had a probe timer under DirectPathRecovery,
+		// and no further event need arrive to arm one.
+		c.peerMap.forEachEndpoint(func(ep *endpoint) {
+			ep.mu.Lock()
+			defer ep.mu.Unlock()
+			ep.wakeDirectPathProbeLocked(mono.Now())
 		})
 	}
 
@@ -3468,6 +3646,7 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 	if ep.updateDiscoKey(n.DiscoKey()) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()
+		ep.publishDirectPathLocked(causeMutation, false)
 		ep.mu.Unlock()
 	}
 
@@ -4137,6 +4316,7 @@ func (c *Conn) Rebind() {
 	metricRebindCalls.Add(1)
 	if err := c.rebind(keepCurrentPort); err != nil {
 		c.logf("%v", err)
+		c.resetAfterFailedBind()
 		return
 	}
 
@@ -4152,6 +4332,19 @@ func (c *Conn) Rebind() {
 		c.maybeCloseDERPsOnRebind(ifIPs)
 	}
 	c.resetEndpointStates()
+}
+
+// resetAfterFailedBind resets the endpoint states, under
+// Options.DirectPathRecovery, after a rebind whose IPv4 bind failed. The old
+// sockets are closed whether or not the new bind succeeded, so what they
+// carried is no longer trusted: this starts the revalidation boundary and
+// publishes each endpoint's clear. Without it a pong the old socket already read
+// would count as fresh after the rebind. The reset touches endpoint state only,
+// so it is safe with the sockets unbound.
+func (c *Conn) resetAfterFailedBind() {
+	if c.directPathRecovery {
+		c.resetEndpointStates()
+	}
 }
 
 // resetEndpointStates resets the preferred address for all peers.
@@ -4271,6 +4464,7 @@ func (c *Conn) UpdateNetmapDelta(muts []netmap.NodeMutation) {
 			}
 			ep.mu.Lock()
 			ep.setEndpointsLocked(views.SliceOf(m.Endpoints))
+			ep.publishDirectPathLocked(causeMutation, false)
 			ep.mu.Unlock()
 		}
 	}
@@ -4881,6 +5075,7 @@ func (c *Conn) HandleDiscoKeyAdvertisement(node tailcfg.NodeView, update packet.
 	if ep.updateTSMPDiscoKey(discoKey) {
 		ep.mu.Lock()
 		ep.changedActiveDiscoLocked()
+		ep.publishDirectPathLocked(causeMutation, false)
 		ep.mu.Unlock()
 	}
 	c.peerMap.upsertEndpoint(ep, oldDiscoKey, true)

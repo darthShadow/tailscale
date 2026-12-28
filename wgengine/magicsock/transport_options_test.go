@@ -6,6 +6,7 @@ package magicsock
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -24,6 +25,7 @@ import (
 	"tailscale.com/net/netmon"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/types/nettype"
 	"tailscale.com/util/eventbus/eventbustest"
 	"tailscale.com/util/usermetric"
 )
@@ -53,8 +55,23 @@ func (c *idlePacketConn) WriteTo(b []byte, a net.Addr) (int, error) {
 
 func newPacketListenerTestConn(t *testing.T, opts Options) *Conn {
 	t.Helper()
-	opts.TestOnlyPacketListener = idlePacketListener{}
+	return newListenerTestConn(t, opts, idlePacketListener{})
+}
+
+func newListenerTestConn(t *testing.T, opts Options, listener nettype.PacketListener) *Conn {
+	t.Helper()
+	opts.TestOnlyPacketListener = listener
 	return newConfiguredTestConn(t, opts)
+}
+
+// failableListener is an idlePacketListener whose binds fail while refuse is set.
+type failableListener struct{ refuse atomic.Bool }
+
+func (f *failableListener) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
+	if f.refuse.Load() {
+		return nil, errors.New("bind refused")
+	}
+	return idlePacketListener{}.ListenPacket(ctx, network, addr)
 }
 
 func newConfiguredTestConn(t *testing.T, opts Options) *Conn {
