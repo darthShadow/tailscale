@@ -56,6 +56,22 @@ import (
 // Send/Recv will completely re-establish the connection (unless Close
 // has been called).
 type Client struct {
+	// StreamDial, when non-nil, supplies a stream that speaks DERP from its
+	// first byte. It owns any transport authentication and HTTP upgrade.
+	// Set it before first use. It is called on every new connection and must
+	// honor ctx. A dial error fails that connection attempt. The client owns
+	// each returned stream. It closes it when the connect fails or its context
+	// ends during the handshake, when a Recv, Send, ForwardPacket, ClosePeer or
+	// NotePreferred fails, when a forwarded write fails or is stuck, and on
+	// Close. A failed SendPing or SendPong closes nothing.
+	//
+	// The stream's Close must return without waiting for the peer, because the
+	// client calls it while it holds the lock that its other calls take. Close
+	// must end the Reads and Writes that are blocked, and may be called more
+	// than once, also at the same time. The Close of a wsconn.NetConn does not
+	// meet this: it waits for the peer. Use the websocket.Conn's CloseNow.
+	StreamDial func(ctx context.Context, url string) (net.Conn, error)
+
 	TLSConfig     *tls.Config        // optional; nil means default
 	HealthTracker *health.Tracker    // optional; used if non-nil only
 	DNSCache      *dnscache.Resolver // optional; nil means no caching
@@ -456,18 +472,33 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 	var node *tailcfg.DERPNode // nil when using c.url to dial
 	var idealNodeInRegion bool
 	switch {
-	case canWebsockets && useWebsockets():
+	case c.StreamDial != nil || (canWebsockets && useWebsockets()):
 		var urlStr string
 		if c.url != nil {
 			urlStr = c.url.String()
 		} else {
+			if len(reg.Nodes) == 0 {
+				return nil, 0, fmt.Errorf("no nodes for %s", c.targetString(reg))
+			}
 			urlStr = c.urlString(reg.Nodes[0])
 		}
-		c.logf("%s: connecting websocket to %v", caller, urlStr)
-		conn, err := dialWebsocketFunc(ctx, urlStr)
-		if err != nil {
-			c.logf("%s: websocket to %v error: %v", caller, urlStr, err)
-			return nil, 0, err
+		dial := dialWebsocketFunc
+		transport := "websocket"
+		if c.StreamDial != nil {
+			dial = c.StreamDial
+			transport = "stream"
+		}
+		c.logf("%s: connecting %s to %v", caller, transport, urlStr)
+		conn, dialErr := dial(ctx, urlStr)
+		if dialErr != nil {
+			c.logf("%s: %s to %v error: %v", caller, transport, urlStr, dialErr)
+			return nil, 0, dialErr
+		}
+		var stopWatchdog func() bool // nil without a watchdog
+		if c.StreamDial != nil {
+			tcpConn = conn
+			stopWatchdog = closeConnOnContext(ctx, conn)
+			defer stopWatchdog()
 		}
 		brw := bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 		derpClient, err := derp.NewClient(c.privateKey, conn, brw, c.logf,
@@ -485,10 +516,17 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 				return nil, 0, err
 			}
 		}
+		if stopWatchdog != nil && !stopWatchdog() {
+			return nil, 0, errEndedInHandshake
+		}
 		c.serverPubKey = derpClient.ServerPublicKey()
 		c.client = derpClient
 		c.netConn = conn
 		c.connGen++
+		if c.StreamDial != nil {
+			localAddr, _ := derpClient.LocalAddr()
+			c.atomicState.Store(ConnectedState{Connected: true, LocalAddr: localAddr})
+		}
 		return c.client, c.connGen, nil
 	case c.url != nil:
 		c.logf("%s: connecting to %v", caller, c.url)
@@ -504,27 +542,8 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 
 	// Now that we have a TCP connection, force close it if the
 	// TLS handshake + DERP setup takes too long.
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-done:
-			// Normal path. Upgrade occurred in time.
-		case <-ctx.Done():
-			select {
-			case <-done:
-				// Normal path. Upgrade occurred in time.
-				// But the ctx.Done() is also done because
-				// the "defer cancel()" above scheduled
-				// before this goroutine.
-			default:
-				// The TLS or HTTP or DERP exchanges didn't complete
-				// in time. Force close the TCP connection to force
-				// them to fail quickly.
-				tcpConn.Close()
-			}
-		}
-	}()
+	stopWatchdog := closeConnOnContext(ctx, tcpConn)
+	defer stopWatchdog()
 
 	var httpConn net.Conn        // a TCP conn or a TLS conn; what we speak HTTP to
 	var serverPub key.NodePublic // or zero if unknown (if not using TLS or TLS middlebox eats it)
@@ -654,6 +673,9 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		}
 	}
 
+	if !stopWatchdog() {
+		return nil, 0, errEndedInHandshake
+	}
 	c.serverPubKey = derpClient.ServerPublicKey()
 	c.client = derpClient
 	c.netConn = tcpConn
@@ -666,6 +688,21 @@ func (c *Client) connectLocked(ctx context.Context, caller string, upgradeWebsoc
 		LocalAddr: localAddr,
 	})
 	return c.client, c.connGen, nil
+}
+
+// errEndedInHandshake fails a connect whose context ended as its handshake
+// finished, so that the watchdog is closing the connection.
+var errEndedInHandshake = errors.New("connection closed as its handshake finished")
+
+// closeConnOnContext interrupts a stalled handshake by closing conn when ctx
+// ends. The returned function stops the watchdog before the successful
+// connection outlives ctx. It reports false if the close has started already,
+// and on any call after the first.
+func closeConnOnContext(ctx context.Context, conn net.Conn) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		// The handshake failed; Close only unblocks it, so its error adds nothing.
+		_ = conn.Close()
+	})
 }
 
 // SetURLDialer sets the dialer to use for dialing URLs.
