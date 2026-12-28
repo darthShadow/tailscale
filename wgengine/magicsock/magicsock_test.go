@@ -650,7 +650,7 @@ func TestPickDERPFallback(t *testing.T) {
 
 	// Test that stickiness works.
 	const someNode = 123456
-	c.myDerp = someNode
+	c.myDerp = someNode // +checklocksignore: c is never started, so only this test uses it
 	if got := c.pickDERPFallback(); got != someNode {
 		t.Errorf("not sticky: got %v; want %v", got, someNode)
 	}
@@ -4112,7 +4112,7 @@ func TestMaybeSetNearestDERP(t *testing.T) {
 			c.eventClient = ec
 			c.homeDERPChangedPub = eventbus.Publish[HomeDERPChanged](ec)
 			c.eventBus = bus
-			c.myDerp = tt.old
+			c.myDerp = tt.old // +checklocksignore: c is new, nothing else uses it yet
 			c.derpMap = derpMap
 			c.health = ht
 

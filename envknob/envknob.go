@@ -426,8 +426,13 @@ func SSHIgnoreTailnetPolicy() bool { return Bool("TS_DEBUG_SSH_IGNORE_TAILNET_PO
 // TKASkipSignatureCheck reports whether to skip node-key signature checking for development.
 func TKASkipSignatureCheck() bool { return Bool("TS_UNSAFE_SKIP_NKS_VERIFICATION") }
 
+// assumeNetworkUp is read once, at package initialization. AssumeNetworkUp sits
+// on the per-packet send path, where an os.Getenv per call costs more than the
+// cached read. Changes made through [Setenv] still show up.
+var assumeNetworkUp = RegisterBool("TS_ASSUME_NETWORK_UP_FOR_TEST")
+
 // AssumeNetworkUp reports whether to assume network connectivity for development.
-func AssumeNetworkUp() bool { return Bool("TS_ASSUME_NETWORK_UP_FOR_TEST") }
+func AssumeNetworkUp() bool { return assumeNetworkUp() }
 
 // App returns the tailscale app type of this instance, if set via
 // TS_INTERNAL_APP env var. TS_INTERNAL_APP can be used to set app type for

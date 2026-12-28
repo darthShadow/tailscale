@@ -394,7 +394,7 @@ type Conn struct {
 	lastFlags          debugFlags                          // at time of last SetNetworkMap
 	privateKey         key.NodePrivate                     // WireGuard private key for this node
 	everHadKey         bool                                // whether we ever had a non-zero private key
-	myDerp             tailcfg.DERPRegionID                // nearest DERP region ID; 0 means none/unknown
+	myDerp             tailcfg.DERPRegionID                /* nearest DERP region ID; 0 if none */ // +checklocks:mu
 	homeless           bool                                // if true, don't try to find & stay conneted to a DERP home (myDerp will stay 0)
 	derpStarted        chan struct{}                       // closed on first connection to DERP; for tests & cleaner Close
 	activeDerp         map[tailcfg.DERPRegionID]activeDerp // DERP regionID -> connection to a node in that region
@@ -1839,11 +1839,28 @@ func (c *Conn) SendTo(flow int, buffs [][]byte, ep conn.Endpoint, offset int) (e
 	return nil
 }
 
+// wireGuardRetryBit is the retry bit of a WireGuard handshake message: bit 31
+// of its little-endian first word, the bit [device.PacketIsRetry] reads.
+const wireGuardRetryBit = 1 << 31
+
 // batchContainsHandshakeRetry reports whether the packet batch contains at least one
-// packet that appears to be a retried handshake.
+// packet that is a retried WireGuard handshake: a handshake initiation or response
+// whose retry bit is set.
+//
+// [device.PacketIsRetry] reads only the retry bit, bit 31 of the little-endian first
+// word. A packet that is not WireGuard can set that bit: in a QUIC short-header packet,
+// byte 3 is part of the connection ID. So a packet counts only when its message type,
+// the first word with the retry bit cleared, is an initiation or a response. A QUIC
+// packet's first byte carries the fixed bit 0x40, so its message type is at least 0x40
+// and never matches.
 func batchContainsHandshakeRetry(buffs [][]byte, offset int) bool {
 	for _, b := range buffs {
-		if device.PacketIsRetry(b[offset:]) {
+		b = b[offset:]
+		if len(b) < 4 || !device.PacketIsRetry(b) {
+			continue
+		}
+		switch binary.LittleEndian.Uint32(b) &^ wireGuardRetryBit {
+		case device.MessageInitiationType, device.MessageResponseType:
 			return true
 		}
 	}
@@ -2029,7 +2046,7 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 	}
 
 	regionID := tailcfg.DERPRegionID(addr.Port())
-	ch := c.derpWriteChanForRegion(regionID, pubKey)
+	ch := c.derpWriteChanForRegion(regionID, pubKey, isDisco) //nolint:varnamelen // upstream's name, used below
 	if ch == nil {
 		metricSendDERPErrorChan.Add(1)
 		return false, nil
@@ -4546,7 +4563,7 @@ func (c *Conn) UpdateStatus(sb *ipnstate.StatusBuilder) {
 			ss.Addrs = append(ss.Addrs, ep.Addr.String())
 		}
 		if c.derpMap != nil {
-			if reg, ok := c.derpMap.Regions[c.myDerp]; ok {
+			if reg, ok := c.derpMap.Regions[c.myDerp]; ok { // +checklocksignore: mu is held, the call is synchronous
 				ss.Relay = reg.RegionCode
 			}
 		}

@@ -61,8 +61,8 @@ func TestForceSetNearestDERP(t *testing.T) {
 	if got != 7 {
 		t.Fatalf("ForceSetNearestDERP(7) = %d, want 7", got)
 	}
-	if c.myDerp != 7 {
-		t.Errorf("c.myDerp = %d after ForceSetNearestDERP, want 7", c.myDerp)
+	if c.myDerp != 7 { // +checklocksignore: c is never started, so only this test uses it
+		t.Errorf("c.myDerp = %d after ForceSetNearestDERP, want 7", c.myDerp) // +checklocksignore: never started
 	}
 
 	if err := eventbustest.Expect(tw, func(e HomeDERPChanged) error {

@@ -33,7 +33,8 @@ import (
 // all reads and writes on the net.Conn will be cancelled.
 //
 // If a message is read that is not of the correct type, the connection
-// will be closed with StatusUnsupportedData and an error will be returned.
+// is dropped without a close handshake, so the peer receives no close
+// status, and an error is returned.
 //
 // Close will close the *websocket.Conn with StatusNormalClosure.
 //
@@ -118,14 +119,19 @@ func (c *netConn) Close() error {
 }
 
 func (c *netConn) Write(p []byte) (int, error) {
-	if c.afterWriteDeadline.Load() {
-		return 0, os.ErrDeadlineExceeded
-	}
-
 	if swapped := c.writing.CompareAndSwap(false, true); !swapped {
 		panic("Concurrent writes not allowed")
 	}
 	defer c.writing.Store(false)
+
+	// Read afterWriteDeadline only once writing is set. The timer does the
+	// reverse, setting that flag before it reads writing, so a deadline that
+	// passes during this call is either seen here or cancels writeContext.
+	// Read first, it can pass between the two and do neither, and then
+	// nothing bounds the call.
+	if c.afterWriteDeadline.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 
 	err := c.c.Write(c.writeContext, c.msgType, p)
 	if err != nil {
@@ -136,16 +142,17 @@ func (c *netConn) Write(p []byte) (int, error) {
 }
 
 func (c *netConn) Read(p []byte) (int, error) {
-	if c.afterReadDeadline.Load() {
-		return 0, os.ErrDeadlineExceeded
-	}
-
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	if swapped := c.reading.CompareAndSwap(false, true); !swapped {
 		panic("Concurrent reads not allowed")
 	}
 	defer c.reading.Store(false)
+
+	// As in Write, read afterReadDeadline only once reading is set.
+	if c.afterReadDeadline.Load() {
+		return 0, os.ErrDeadlineExceeded
+	}
 
 	if c.eofed {
 		return 0, io.EOF
@@ -163,7 +170,10 @@ func (c *netConn) Read(p []byte) (int, error) {
 		}
 		if typ != c.msgType {
 			err := fmt.Errorf("unexpected frame type read (expected %v): %v", c.msgType, typ)
-			c.c.Close(websocket.StatusUnsupportedData, err.Error())
+			// Not Close: its handshake first reads the rest of this
+			// frame with no deadline, so a peer that sends part of it
+			// and stops would hold Read.
+			_ = c.c.CloseNow()
 			return 0, err
 		}
 		c.reader = r
